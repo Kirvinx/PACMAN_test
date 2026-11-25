@@ -1,27 +1,29 @@
-# Pacman Agent
+# 2Pac: Pacman Capture the Flag agent
 
-A template for coding a pacman agent.
+Contest agent of team **2Pac** (members in `TEAM.md`), built on the
+[pacman-agent](https://github.com/aig-upf/pacman-agent) template.
 
-## Setting up the environment
-1. Copy the code from this framework to create your Pacman Agent.
-2. Clone your own pacman-agent repository (e.g., `git clone git@github.com:Username/pacman-agent.git`)
-3. Go into pacman-agent folder, `cd pacman-agent/`
-4. Run `git submodule update --init --remote` to pull the last pacman-contest
-5. Create a virtual environment (e.g., `python3.8 -m venv venv`)
-6. Activate the virtual environment with `source venv/bin/activate`
-7. Go to the pacman-contest folder and install the requirements:
-    - `cd pacman-contest/`
-    - `pip install -r requirements.txt`
-    - `pip install -e .`
+## What is needed to run it
 
-## Coding a new agent
-In the root folder do the following:
-1. Create in `my_team.py` a class with the name of your agent that inherits from `CaptureAgent`, e.g. `class ReflexCaptureAgent(CaptureAgent):`
-2. In the new class, override the `def choose_action(self, game_state):` function to return the best next action (check the given source code example).
-3. (Optional) Add any other functions to the class for reasoning / learning and improving your agents decision which could also use other code sources in the same folder.
+| Path | Purpose |
+|---|---|
+| `my_team.py` | The agent. Contest entry point, defines `create_team` |
+| `supplementary_materials/` | **Required.** Python modules and the trained network's weights (`nn_weights.py`, 16 MB) that `my_team.py` imports |
 
-To debug the agent you can run `capture.py` between the `baseline_team` and your current agent:
-1. `cd pacman-contest/src/contest/`
-2. `python capture.py -r baseline_team -b ../../../my_team.py`
+Both must stay in the same folder. Nothing is downloaded and no files are written.
 
+- **Python** 3.8 or newer
+- **NumPy** is required (listed as available in the contest's `CONTEST.md`). Tested with Python 3.8 and NumPy 1.17 to 1.24
+- Runs on a single thread and one CPU core. No GPU and no other libraries
 
+`pacman-contest/` (submodule), `scripts/` and `requirements.txt` come from the template and are only used for local development.
+
+## Running a game locally
+
+1. Clone this repository and go into it
+2. `git submodule update --init --remote` to get the contest framework
+3. `python3.8 -m venv venv` and `source venv/bin/activate`
+4. `pip install numpy`
+5. `cd pacman-contest/`, then `pip install -r requirements.txt` and `pip install -e .`
+6. `cd src/contest/`
+7. `python capture.py -r baseline_team -b ../../../my_team.py`
