@@ -1,19 +1,15 @@
 # Team Information
 
-**Course:** _[fill your course code and name]_
+**Course:** Autonomous Systems 2026-32806-T1
 
 **Semester:** Semester 2, 2020
 
-**Instructor:** _[name of your instructor]_
+**Instructor:** JAVIER SEGOVIA AGUAS
 
-**Team name:** _[replace this with team name in plan text]_
+**Team name:** 2Pac
 
 **Team members:**
 
-* Student 1's Student number - Full Name - Student email - Student Github id
-* Student 2's Student number - Full Name - Student email - Student Github id
-* Student 3's Student number - Full Name - Student email - Student Github id
-
-Replace the lines above with the correct details of members. Delete or add lines as needed.
-
-Student numbers should just be the **numbers**.
+* 283354 - Jakob Wilhelm Fidelio Nunnendorf - jakobwilhelmfidelio.nunnendorf01@estudiant.upf.edu - jakobnunnendorf
+* 233335 - Kamel Brouthen - kamel.brouthen01@estudiant.upf.edu - BrouthenKamel
+* 283337 - Ruben Ferreira - ruben.ferreira01@estudiant.upf.edu - Kirvinx
