@@ -1,9 +1,3 @@
-"""Experimental leaf features for a root route context, NOT a network integration.
-
-Python 3.8, stdlib only. Team slots stay attached to their original agents; encode
-reorders them to (acting agent, teammate). Canonical actions: N,S,E,W,Stop, reflected
-for blue. No pathfinding, replanning, route tracing or mutable cache in encode().
-"""
 from dataclasses import dataclass, field
 import hashlib
 
@@ -25,8 +19,6 @@ _DELTAS = ((0,1),(0,-1),(1,0),(-1,0),(0,0))
 
 
 class Leaf(object):
-    """What RouteContext.encode reads from a leaf (2026-11-13): the deployment builds this instead of a frozen
-    Problem per evaluation. Same fields, same values."""
     __slots__ = ('positions', 'carrying', 'food', 'needed')
 
     def __init__(self, positions, carrying, food, needed):
@@ -35,7 +27,6 @@ class Leaf(object):
 
 @dataclass(frozen=True)
 class FeatureGeometry:
-    """Precompute canonical legal destinations once per maze/team view."""
     maze: object
     destinations: tuple
 
@@ -58,18 +49,10 @@ class RouteContext:
     food_scale: float
     root_finished: bool
     context_key: str
-    # per food layout (frozenset): the remaining assigned pellets per slot, their chain cost after the first target
-    # (pellet to pellet, then home), and the new / unassigned counts -- integers, so reusing them is exact
     _food_memo: dict = field(default_factory=dict, compare=False, hash=False, repr=False)
 
     @classmethod
     def build(cls, geometry, root, route_plan, initial_food_count):
-        """Build once per root from actual pickup credit in the supplied plan.
-
-        Includes incidental pickups, not just named waypoints. The plan must be
-        produced for root and geometry.maze. initial_food_count is the ORIGINAL
-        number on this enemy half, used for scaling on layouts larger than 30 food.
-        """
         validate(geometry.maze, root)
         if initial_food_count < len(root.food)+sum(root.carrying):
             raise ValueError('initial food count is smaller than remaining plus carrying')
@@ -93,21 +76,6 @@ class RouteContext:
                    float(max(1, initial_food_count)), route_plan.finish_ply is not None, key)
 
     def encode(self, leaf, me_slot=0, disrupted=False):
-        """27 floats describing the inherited plan, not a reoptimized leaf plan.
-
-        Route cost reconnects currently remaining assigned pellets in root pickup
-        order, then returns to nearest home. It ignores incidental pickups and
-        intermediate deposits in this estimate. Deposit amount is carrying plus
-        assigned pickups, NOT an exact prediction of the next deposit.
-
-        New/reappearing food sets refresh_required. Caller must also pass disrupted
-        for captures/respawns or other known invalidations: these cannot always be
-        inferred from food alone. No hidden carry/history state is maintained.
-        Illegal action progress is -1; an inactive route has all-zero progress.
-
-        2026-11-13: what depends only on the food layout is memoised per context (_food_memo); the route cost is
-        the same integer sum, grouped as distance + (pellet chain + home).
-        """
         if me_slot not in (0,1):
             raise ValueError('me_slot must be 0 or 1')
         maze, food = self.geometry.maze, leaf.food
@@ -163,9 +131,4 @@ class RouteContext:
         return tuple(values)
 
     def evaluation_key(self, state_key, me_slot=0, disrupted=False):
-        """Example cache namespace; append normal belief/history keys as appropriate.
-
-        The existing production cache is not changed by this standalone prototype.
-        state_key must cover all leaf inputs (including food, positions and carry).
-        """
         return (self.context_key, state_key, me_slot, bool(disrupted))

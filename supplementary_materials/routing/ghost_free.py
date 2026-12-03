@@ -1,11 +1,3 @@
-"""Deterministic, ghost-free two-agent collection planner (Python 3.8, stdlib only).
-
-Experimental reference, not a neural feature or production agent. `needed` is
-ADDITIONAL food to bank. Slot 0 moves at relative plies 0,4,...; slot 1 at 2,6,... .
-`finish_ply` counts elapsed engine plies (the first move finishes at ply 1).
-No captures/scared movement/capsule effects are modeled. Banking occurs on entry
-home; food touched along connecting paths counts, once, for the actual collector.
-"""
 from collections import deque
 from dataclasses import dataclass
 from heapq import nsmallest
@@ -36,8 +28,6 @@ class Maze:
                 raise ValueError('topology belongs to a different maze')
             self.adj = tuple(tuple(sorted(self.index[q] for q in topology.neighbors[pos])) for pos in self.cells)
             self.corridors = frozenset(self.index[pos] for pos in topology.corridor_nodes)
-        # Pure dead-end chains, ordered mouth -> tip, excluding the junction.
-        # Reuse supplied topology categories/adjacency; no all-pairs work here.
         tips = (sorted(self.index[pos] for pos in topology.dead_end_nodes)
                 if topology is not None else [c for c,ns in enumerate(self.adj) if len(ns)==1])
         branches = set()
@@ -56,9 +46,6 @@ class Maze:
             if not distancer.is_ready_for_maze_distance():
                 raise ValueError('engine maze distances are not ready; refusing Manhattan fallback')
             n = len(self.cells)
-            # The stock Distancer's shared immutable lookup, already populated by
-            # CaptureAgent.register_initial_state. Materialize fast native rows,
-            # not another graph search and not per-lookup wrapper calls in planning.
             cached = distancer._distances
             for a in self.cells:
                 values = (cached[(a,b)] for b in self.cells)
@@ -70,8 +57,6 @@ class Maze:
             if set(source_index) != set(self.cells) or len(source_index) != len(distance_cells):
                 raise ValueError('distance coordinates do not match maze')
             order = [source_index[pos] for pos in self.cells]
-            # Reorder/cast a dense encoder matrix in bulk before making native rows.
-            # Avoid Python scalar indexing/conversion at every matrix entry.
             n = len(self.cells)
             if getattr(distances, 'ndim', None) == 2 and hasattr(distances, 'take'):
                 if distances.shape != (n,n):
@@ -106,18 +91,12 @@ class Maze:
 
     @classmethod
     def from_distancer(cls, walls, distancer, red=True, topology=None):
-        """Use the stock CaptureAgent's already-prepared distance cache."""
         rows = [''.join('%' if walls[x][y] else ' ' for x in range(walls.width))
                 for y in range(walls.height-1,-1,-1)]
         return cls(rows, red=red, topology=topology, distancer=distancer)
 
     @classmethod
     def from_context(cls, ctx, red=True, topology=None):
-        """Reuse an existing nn_encoder.EncoderContext without changing its inputs.
-
-        Cell IDs are remapped, including blue's reflected order. The source context
-        and topology are read-only. This does not wire routing into deployment.
-        """
         rows = [['%'] * int(ctx.W) for _ in range(int(ctx.H))]
         for x,y in ctx.xy:
             rows[int(ctx.H)-1-int(y)][int(x)] = ' '
@@ -125,7 +104,6 @@ class Maze:
                    distances=ctx.D, distance_cells=ctx.xy)
 
     def path(self, a, b):
-        """Canonical shortest path, excluding the starting cell."""
         key = (a, b)
         if key not in self._paths:
             if self.dist[a][b] == INF:
@@ -145,7 +123,6 @@ class Problem:
     food: frozenset
     needed: int
     deadline: int = 1200
-    # Lowest engine-index agent receives food if both occupy the eating cell.
     credit_order: Tuple[int, int] = (0, 1)
 
 
@@ -190,7 +167,6 @@ def validate(maze, p):
 
 
 def trace(maze, p, paths, routes=((), ())):
-    """Execute explicit cell paths on the actual alternating team-move schedule."""
     pos, carry, food = list(p.positions), list(p.carrying), set(p.food)
     banked, events = 0, []
     finish = 0 if p.needed == 0 else None
@@ -233,22 +209,12 @@ def evaluate(maze, p, routes):
 
 
 class _PlanEvaluator:
-    """Root-local tour reuse and event-only execution of trusted generated paths.
-
-    The public trace/evaluate functions remain the independent, checked reference.
-    Walking through empty cells cannot change food or banking. Retain food visits
-    and home entries, including the first stationary turn of an empty tour. Actual
-    positions at each event still decide pickup credit when teammates overlap.
-    """
     def __init__(self, maze, problem):
         self.maze, self.problem = maze, problem
         self.tours = [{}, {}]
         self.segments = {}
 
     def _segment(self, maze, u, v):
-        """Path u -> v and its events relative to the segment: (path, first-cell event if the tour starts here,
-        first-cell event otherwise, ((k, cell) for the later cells that are events)). A cell is an event when it
-        holds food or enters home; for the first cell the previous one is u, except at the very start of a tour."""
         seg = maze.path(u, v)
         food_set, home = self.problem.food, maze.home
         inner = []
@@ -266,8 +232,6 @@ class _PlanEvaluator:
         return out
 
     def _tour(self, maze, p, a, route):
-        """(path, events) of slot a's tour, cached per route: exactly what __call__ builds, assembled from cached
-        segments (2026-11-13) instead of a walk over every cell."""
         segments = self.segments
         current, parts = p.positions[a], []
         for target in route:
@@ -293,9 +257,6 @@ class _PlanEvaluator:
         return cached
 
     def trial(self, maze, p, routes, bound=None):
-        """__call__ for a trial that is only COMPARED (2026-11-13): the same event walk, but it keeps only what the
-        objective needs and builds no Plan. Returns _WORSE where __call__ does, else a _Trial with the identical
-        objective, routes and finish_ply; any other field is computed by __call__ on first access."""
         tours = self.tours
         r0, r1 = routes
         t0 = tours[0].get(r0)
@@ -339,11 +300,6 @@ class _PlanEvaluator:
         return _Trial(routes, (1, -banked, -(carry[0]+carry[1]), length), None, self, maze, p)
 
     def __call__(self, maze, p, routes, bound=None):
-        """`bound` (2026-10-10, port of route.cpp's exact cut-off): the incumbent this trial
-        will be compared against. When the incumbent FINISHED at ply F, a trial that has not
-        finished by an event later than F can only end with a worse objective (finish > F, or
-        unfinished), so it stops there and returns _WORSE, which loses every comparison the
-        callers make -- the same plan is selected as without the bound."""
         paths, schedules = [], []
         for a, route in enumerate(routes):
             cached = self.tours[a].get(route)
@@ -361,8 +317,6 @@ class _PlanEvaluator:
             if cut is not None and ply > cut:
                 return _WORSE
             if dest in food:
-                # At ply 4*n+1, slot 1 has taken n moves; at 4*n+3,
-                # slot 0 has taken n+1. Completed tours wait at their endpoint.
                 other = 1-a
                 moves = (ply+1-2*other)//4
                 path = paths[other]
@@ -379,7 +333,6 @@ class _PlanEvaluator:
 
 
 class _Worse:
-    """Stand-in for a trial cut off by `bound`: its objective sorts after every real one."""
     objective = (2,)
     routes = ()
     finish_ply = None
@@ -389,7 +342,6 @@ _WORSE = _Worse()
 
 
 class _Trial(object):
-    """A compared trial (see _PlanEvaluator.trial): objective, routes, finish_ply; the rest of the Plan on demand."""
     __slots__ = ("routes", "objective", "finish_ply", "_src")
 
     def __init__(self, routes, objective, finish_ply, evaluator, maze, p):
@@ -411,11 +363,6 @@ def route_length(maze, start, route, carry=0):
 
 
 def greedy_routes(maze, p, insertion=False):
-    """Joint assignment: balance predicted route completion; deterministic ties.
-
-    2026-11-13: the candidate score (k1, k2, delta, a, j, f) is compared field by field without building the
-    tuple. The scan visits (a, j, f) in increasing order, so on equal (k1, k2, delta) the earlier candidate keeps
-    winning, exactly as the tuple comparison did."""
     routes = [[], []]
     remaining = set(p.food)
     dist, home_dist = maze.dist, maze.home_dist
@@ -424,7 +371,7 @@ def greedy_routes(maze, p, insertion=False):
         lengths = [route_length(maze, positions[a], routes[a], carrying[a]) for a in range(2)]
         best = None
         b1 = b2 = b3 = 0
-        candidates = sorted(remaining)   # hoisted: `remaining` is fixed within this round
+        candidates = sorted(remaining)
         for a in range(2):
             r = routes[a]
             la, lo = lengths[a], lengths[1-a]
@@ -458,19 +405,13 @@ def greedy_routes(maze, p, insertion=False):
                             b1, b2, b3, best = k1, k2, delta, (a, j, f)
         a, j, f = best
         routes[a].insert(j, f)
-        # Food encountered on connectors is an opportunity too; no need to target it twice.
         covered = set().union(*route_paths(maze, p, routes))
-        # Match the training planner's monotonically shrinking construction set.
-        # Insertion can reroute a connector away from previously covered food;
-        # C++ does not reinsert that pellet into the candidate set. Exact evaluation
-        # still determines which pellets the resulting route actually collects.
         remaining.difference_update(covered)
         remaining.discard(f)
     return tuple(map(tuple, routes))
 
 
 def neighbors(routes):
-    """Deletion, relocation between/within tours, and 2-opt reversal."""
     for a in range(2):
         r = routes[a]
         for i, food in enumerate(r):
@@ -491,8 +432,6 @@ def neighbors(routes):
 
 
 def neighbor_set(routes):
-    """set(neighbors(routes)), building each pair once (2026-11-13). The set is all plan() uses: it is ranked by
-    unique keys, so iteration order does not matter."""
     out = set()
     add = out.add
     for a in range(2):
@@ -518,12 +457,6 @@ def neighbor_set(routes):
 
 
 def compact_routes(maze, p, routes):
-    """Drop corridor waypoints only when the entire traversed path stays identical.
-
-    Food on removed waypoints still gets collected. This preserves the current
-    trajectory, but changes the later local-search neighborhood (not a guarantee
-    that the final optimized plan is identical or better).
-    """
     out = []
     for a, original in enumerate(routes):
         route = list(original)
@@ -541,7 +474,6 @@ def compact_routes(maze, p, routes):
 
 
 def nearest_routes(maze, p):
-    """Cheap deterministic alternative seed, using joint nearest-food assignment."""
     routes, remaining = [[], []], set(p.food)
     while remaining:
         _, a, f = min((maze.dist[routes[a][-1] if routes[a] else p.positions[a]][f], a, f)
@@ -554,12 +486,6 @@ def nearest_routes(maze, p):
 
 
 def return_options(maze, p, routes):
-    """Prefix routes ending at every encountered food, even compacted-away food.
-
-    Each option returns home using the existing canonical shortest path. Food
-    coverage is a bit mask for inexpensive joint feasibility/finish-time ranking.
-    Actual pickup ownership and intermediate deposits are checked with trace.
-    """
     bits = {f: 1 << j for j, f in enumerate(sorted(p.food))}
     options = []
     for a, route in enumerate(routes):
@@ -591,11 +517,6 @@ def return_options(maze, p, routes):
 
 
 def early_returns(maze, p, incumbent, limit=12, evaluator=evaluate):
-    """Bounded prefix-pair refinement; never discards a better incumbent.
-
-    Rank by the time both routes finish banking, then trace the best pairs. This
-    is a heuristic (intermediate banking can finish earlier), not an exact solver.
-    """
     options = return_options(maze, p, incumbent.routes)
     pool = []
     for r0, l0, m0 in options[0]:
@@ -615,7 +536,6 @@ def early_returns(maze, p, incumbent, limit=12, evaluator=evaluate):
 
 
 def omission_neighbors(maze, p, routes, segments=False, dead_ends=False):
-    """Joint omissions are proposals only; the exact evaluator decides feasibility."""
     if segments:
         for a, route in enumerate(routes):
             for i in range(len(route)):
@@ -632,7 +552,6 @@ def omission_neighbors(maze, p, routes, segments=False, dead_ends=False):
                 if cut == routes:
                     continue
                 yield cut
-                # Retain a shallower turnaround even when compaction hid it.
                 if depth:
                     for a, route in enumerate(routes):
                         first = next((i for i,c in enumerate(route) if c in removed), None)
@@ -645,14 +564,6 @@ def omission_neighbors(maze, p, routes, segments=False, dead_ends=False):
 def plan(maze, p, improve=True, rounds=6, candidates=96, compact=True,
          quota=True, segments=False, dead_ends=True, quota_rank=False,
          quota_before=False):
-    """Bounded deterministic local search; NOT a guarantee of global optimality.
-
-    Replanning is a pure function of current state: call again after food changes,
-    a teammate deviates, or an agent respawns. No stale hidden plan or wall-clock cutoff.
-    Default: path-preserving compaction, dead-end cuts, then bounded early returns.
-    Broad segment deletion, coverage-aware ranking and pre-search quota trimming
-    are experimental ablation switches, disabled after quality/timing comparisons.
-    """
     validate(maze, p)
     evaluate = _PlanEvaluator(maze, p)
     if p.needed == 0:
@@ -670,19 +581,15 @@ def plan(maze, p, improve=True, rounds=6, candidates=96, compact=True,
         if other.objective < best.objective:
             best = other
         if quota and quota_before:
-            # Compare diverse quota-aware seeds, preserving the incumbent.
             for routes in (best.routes, prepare(nearest_routes(maze, p))):
                 seed = evaluate(maze, p, routes); evaluations += 1
                 trial, count = early_returns(maze, p, seed, evaluator=evaluate); evaluations += count
                 if (trial.objective, trial.routes) < (best.objective, best.routes):
                     best = trial
             best = evaluate(maze, p, prepare(best.routes))
-        # Many neighbors share an unchanged or once-cut tour, also between rounds: lengths depend only on this
-        # problem. Cache them, and select only the shortlist rather than sorting the entire neighborhood.
         length_cache = [{}, {}]
         bits = {f: 1 << j for j,f in enumerate(sorted(p.food))} if quota_rank else {}
         for _ in range(rounds):
-            # Geometric ranking is only a shortlist; accept using exact joint execution.
             pool = neighbor_set(best.routes)
             pool.update(omission_neighbors(maze, p, best.routes, segments, dead_ends))
             def rank(routes):
@@ -711,7 +618,6 @@ def plan(maze, p, improve=True, rounds=6, candidates=96, compact=True,
             if quota_rank:
                 shortlist = nsmallest(candidates, pool, key=rank)
             else:
-                # rank() inlined (2026-11-13): keys are unique (they end with the routes), so this is the same order
                 lc0, lc1 = length_cache
                 pos0, pos1 = p.positions
                 car0, car1 = p.carrying
@@ -749,11 +655,6 @@ def plan(maze, p, improve=True, rounds=6, candidates=96, compact=True,
 
 
 def exact(maze, p, max_states=250000):
-    """Exhaustive BFS over every legal team move, for tiny correctness/quality cases.
-
-    Raises on the explicit state cap; never presents a truncated run as an optimum.
-    Returns None only if the target is unreachable within the deadline.
-    """
     validate(maze, p)
     food = tuple(sorted(p.food)); bits = {f: 1 << i for i, f in enumerate(food)}
     initial_total = len(food)+sum(p.carrying)

@@ -1,9 +1,3 @@
-"""Size-gated root planning for route features; deterministic work limits.
-
-The full reference planner is unchanged. Large boards use bounded greedy
-construction instead of insertion construction and local-neighborhood expansion.
-This bounds algorithmic work, not elapsed time on arbitrary hardware/layouts.
-"""
 from dataclasses import dataclass
 
 from .features import RouteContext
@@ -11,8 +5,8 @@ from .ghost_free import evaluate, plan, validate
 
 FULL_FOOD_LIMIT = 40
 FULL_CELL_LIMIT = 512
-MAX_CANDIDATE_CHECKS = 32768  # per construction, two constructions
-MAX_WAYPOINTS = 192         # combined across both agents, per construction
+MAX_CANDIDATE_CHECKS = 32768
+MAX_WAYPOINTS = 192
 
 
 @dataclass(frozen=True)
@@ -28,8 +22,6 @@ def _bounded_routes(maze, p, balanced, max_checks, max_waypoints):
     routes, endpoints = [[], []], list(p.positions)
     lengths, remaining, checks, added = [0, 0], set(p.food), 0, 0
     while remaining and added < max_waypoints:
-        # Only start a complete deterministic scan if it fits the work budget.
-        # This avoids choosing a biased candidate from a truncated scan.
         if checks + 2*len(remaining) > max_checks:
             break
         best = None
@@ -51,7 +43,7 @@ def _bounded_routes(maze, p, balanced, max_checks, max_waypoints):
                     best = score, a, f
         _, a, f = best
         segment = maze.path(endpoints[a], f)
-        remaining.difference_update(segment)  # account for incidental food once
+        remaining.difference_update(segment)
         remaining.discard(f)
         routes[a].append(f); endpoints[a] = f
         lengths[a] += len(segment); added += 1
@@ -61,13 +53,6 @@ def _bounded_routes(maze, p, balanced, max_checks, max_waypoints):
 def prepare_features(geometry, root, initial_food_count, *,
                      full_food_limit=FULL_FOOD_LIMIT, full_cell_limit=FULL_CELL_LIMIT,
                      max_checks=MAX_CANDIDATE_CHECKS, max_waypoints=MAX_WAYPOINTS):
-    """Recommended prototype entry point; includes a large-map fallback.
-
-    A bounded plan can bank only part of the needed food. Feature context flags
-    root_plan_finished accordingly and reports unassigned food. This is a useful
-    partial collection suggestion, not a claim of solving the full-board quota.
-    Both Python and future C++ training must use the same size/work policy.
-    """
     maze = geometry.maze
     validate(maze, root)
     if min(full_food_limit, full_cell_limit, max_checks, max_waypoints) < 0:
@@ -79,7 +64,6 @@ def prepare_features(geometry, root, initial_food_count, *,
     else:
         mode = 'bounded'
         selected = evaluate(maze, root, ((), ()))
-        # A sufficient immediate return needs no food construction.
         if root.needed and sum(root.carrying) < root.needed:
             for balanced in (False, True):
                 routes, nchecks, npoints = _bounded_routes(

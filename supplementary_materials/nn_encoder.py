@@ -1,28 +1,3 @@
-"""numpy twin of sim/csrc/encode.cpp (ENCODER_VERSION 9) -- 4529 base inputs plus 27 route descriptors.
-
-    2 windows x 19 planes x 9x9 = 3078 | 9 coarse planes x 17x9 = 1377 | 74 scalars | 27 route = 4556
-
-v9 (2026-11-03, true-state rules) is v8 without the 306 belief inputs, which were always zero here.
-
-Split in two so the same code serves both sides of the conformance test:
-
-  * `EncoderContext` holds everything fixed for a game -- walls, the all-pairs distance matrix,
-    trap depths, half-masks, coarse bin assignment, window index tables. Built once in
-    register_initial_state (measured: 39 ms on the largest layout, against a 15 s budget).
-  * `Position` is the per-node mutable state. `EncoderContext.encode(pos, me, prev)` is the
-    hot path and must stay vectorised.
-
-Performance rules this file obeys, each one measured (see tune/encoder_cost.py):
-  * NEVER write numpy arrays element by element from Python. A 58-assignment scalar loop cost
-    63 us of a 131 us encode -- half the encoder, none of it real work. 8.6x when vectorised.
-  * Compute nearest-X as a PER-CELL field once (`D[:, targets].min(1)`), not per window cell.
-    encode.cpp's `nearest()` lambda loops targets inside the window loop; hoisting it out was
-    2.4x. Food/capsule fields are cached, since they only change when something is eaten.
-  * Do not "optimise" with stacked gathers or a binning matmul -- both measured SLOWER.
-
-The canonical frame is a VIEW, never a mutation: for blue, window offsets are negated and the
-coarse map is point-reflected, so "my home is on the left" holds for both teams.
-"""
 import numpy as np
 
 WIN_R, WIN, WIN_PLANES = 4, 9, 19
@@ -43,22 +18,17 @@ MIN_FOOD = 2
 
 
 def dnorm(d):
-    """encode.cpp dnorm: negative (unreachable) -> 1.0, else min(d, 80)/80."""
     d = np.asarray(d)
     return np.where(d < 0, 1.0, np.minimum(d, DIST_CAP) / float(DIST_CAP)).astype(np.float32)
 
 
 def dnorm_scalar(d):
-    """Scalar dnorm. The array version costs ~3 us per call in numpy dispatch, and the per-slot
-    scalar block calls it 24 times per encode -- 72 us of the 290 us encoder went here."""
     if d < 0:
         return 1.0
     return (d if d < DIST_CAP else DIST_CAP) / float(DIST_CAP)
 
 
 def depth_norm(d):
-    """log1p(min(d,80))/log1p(80); 0 for d<=0. Log scale because trap depth reaches 77 and a
-    linear min(d,6)/6 saturated for ~65% of trap cells."""
     d = np.asarray(d)
     return np.where(d <= 0, 0.0,
                     np.log1p(np.minimum(np.maximum(d, 0), DEPTH_CAP)) / np.log1p(float(DEPTH_CAP))
@@ -66,7 +36,6 @@ def depth_norm(d):
 
 
 class Position(object):
-    """Per-node mutable state. Cell indices are into EncoderContext.cells."""
 
     __slots__ = ("agent_cell", "is_pacman", "scared", "carrying", "returned",
                  "food", "capsule", "score", "timeleft", "lists")
@@ -78,59 +47,44 @@ class Position(object):
         self.scared = np.asarray(scared, np.int32)
         self.carrying = np.asarray(carrying, np.int32)
         self.returned = np.asarray(returned, np.int32)
-        self.food = np.asarray(food, bool)        # (ncells,)
-        self.capsule = np.asarray(capsule, bool)  # (ncells,)
+        self.food = np.asarray(food, bool)
+        self.capsule = np.asarray(capsule, bool)
         self.score = int(score)
         self.timeleft = int(timeleft)
-        # (cells, is_pacman, scared, carrying, returned) as Python ints/bools, when the caller has them already
-        # (contest_game): the deployment hot paths read these instead of converting the arrays back with tolist().
-        # A snapshot: whoever mutates the arrays afterwards must set lists = None (nothing in deployment does).
         self.lists = None
 
 
 class EncoderContext(object):
-    """Everything fixed for one game. Build once; `encode` is the hot path."""
 
     def __init__(self, width, height, wall_xy, dist, trap_depth, in_trap,
                  red_half, capsule_cells, start_cells, agent_is_red, total_food, xy,
                  pocket_id=None, pocket_exits=None):
         self.W, self.H = int(width), int(height)
-        self.xy = np.asarray(xy, np.int32)                  # (ncells, 2) map coords per cell id
+        self.xy = np.asarray(xy, np.int32)
         self.n = self.xy.shape[0]
-        self.D = np.asarray(dist, np.float32)               # (n, n), UNREACHABLE stored as -1
+        self.D = np.asarray(dist, np.float32)
         self.trap_depth = np.asarray(trap_depth, np.int32)
         self.in_trap = np.asarray(in_trap, bool)
-        self.red_half = np.asarray(red_half, bool)          # per cell: is this the red half?
+        self.red_half = np.asarray(red_half, bool)
         self.capsule_cells = list(capsule_cells)
         self.start_cells = np.asarray(start_cells, np.int32)
         self.agent_is_red = np.asarray(agent_is_red, bool)
         self.total_food = int(total_food)
 
-        # cell-id grid, -1 for walls, padded so a 9x9 window never needs bounds checks
         grid = np.full((self.W, self.H), -1, np.int32)
         grid[self.xy[:, 0], self.xy[:, 1]] = np.arange(self.n, dtype=np.int32)
         self.grid = grid
         self.pad = np.full((self.W + 2 * WIN_R, self.H + 2 * WIN_R), -1, np.int32)
         self.pad[WIN_R:WIN_R + self.W, WIN_R:WIN_R + self.H] = grid
 
-        # precomputed normalisations (static for the game)
         self.depth_n = depth_norm(self.trap_depth)
-        self.dnorm_D = dnorm(self.D)                        # (n, n) normalised distances
+        self.dnorm_D = dnorm(self.D)
 
-        # distance to each half, per cell (encode.cpp plane 15)
         red_cells = np.flatnonzero(self.red_half)
         blue_cells = np.flatnonzero(~self.red_half)
         self.dist_to_red = self._min_dist_to(red_cells)
         self.dist_to_blue = self._min_dist_to(blue_cells)
 
-        # ---- coarse binning -----------------------------------------------------------
-        # encode.cpp walks bin (i,j) over the half-open VIEW range
-        #     x0 = (i*W)//CW,   x1 = ceil((i+1)*W / CW)
-        # where x1 is a CEILING while the next bin's x0 is a floor, so whenever CW does not
-        # divide W the bins OVERLAP and a cell belongs to several. 34x18 (random mazes) is the
-        # ONLY geometry where they do not -- jumbo 46x26, default 32x16 and distant 40x16 all
-        # overlap on 16/17 column and 8/9 row boundaries. One-bin-per-cell is therefore correct
-        # only on random mazes, so membership is stored explicitly as (bin, cell) pairs.
         self._members = {}
         for red in (True, False):
             bins, cids = [], []
@@ -146,18 +100,14 @@ class EncoderContext(object):
                         x = vx if red else self.W - 1 - vx
                         for vy in range(y0, y1):
                             y = vy if red else self.H - 1 - vy
-                            tot[b] += 1.0                    # counts WALL cells too
+                            tot[b] += 1.0
                             c = int(grid[x, y])
                             if c >= 0:
                                 bins.append(b)
                                 cids.append(c)
             self._members[red] = (np.asarray(bins, np.int64),
                                   np.asarray(cids, np.int64), tot)
-        # dnorm of the half-distances is static for the game -- it was being recomputed
-        # (an n-element where+minimum+astype) on every single encode.
         self._dhalf = {True: dnorm(self.dist_to_red), False: dnorm(self.dist_to_blue)}
-        # Window geometry and static planes depend only on the maze, centre and colour.
-        # Keep them out of encode(): a search revisits the same centres thousands of times.
         self._windows = {}
         self._coarse_static = {}
         self._coarse_dist = {}
@@ -186,9 +136,6 @@ class EncoderContext(object):
             self._coarse_static[red] = (tot > 0, free > 0, safe_tot, safe_free,
                 np.where(tot > 0, (tot - free) / safe_tot, 1.0),
                 np.where(free > 0, depth_sum / safe_free, 0.0))
-        # ---- trap geometry, for the per-slot trap_margin scalar (q[11]) -----------------
-        # Measured: q[11] is nonzero on ~88% of agent-slot observations, so leaving it at 0
-        # (as a first cut did) silently zeroes a trained input almost all the time.
         self.pocket_id = (np.asarray(pocket_id, np.int32) if pocket_id is not None
                           else np.full(self.n, -1, np.int32))
         self.pocket_exits = list(pocket_exits) if pocket_exits is not None else []
@@ -218,14 +165,7 @@ class EncoderContext(object):
     def cell_at(self, x, y):
         return int(self.grid[x, y])
 
-    # ---- per-cell nearest-X fields ---------------------------------------------------
     def _nearest_field(self, targets, key=None):
-        """dnorm(min maze distance from every cell to any target), as one (n,) vector.
-
-        Hoisted out of the window loop on purpose: encode.cpp recomputes this per window cell,
-        which is 81 x |targets| lookups per window. `key` caches it -- food and capsules change
-        only when something is eaten, so most nodes of a search reuse the same field.
-        """
         if key is not None and key in self._near_cache:
             return self._near_cache[key]
         if len(targets) == 0:
@@ -246,9 +186,7 @@ class EncoderContext(object):
     def reset_cache(self):
         self._near_cache.clear()
 
-    # ---- the hot path ----------------------------------------------------------------
     def encode(self, pos, me, prev, out=None, route=None):
-        """prev[i] = [x, y, x2, y2] of agent i's last two cells (-1 when unknown)."""
         out = self._out if out is None else out
         out[:] = 0.0
         red = bool(self.agent_is_red[me])
@@ -261,8 +199,8 @@ class EncoderContext(object):
         cap_eat = cap_on[not red]
 
         enemy = np.flatnonzero(~mine)
-        eg_cell = np.full(self.n, -1, np.int32)     # first enemy GHOST on a cell
-        ep_cell = np.full(self.n, -1, np.int32)     # first enemy PACMAN on a cell
+        eg_cell = np.full(self.n, -1, np.int32)
+        ep_cell = np.full(self.n, -1, np.int32)
         for j in enemy:
             c = int(pos.agent_cell[j])
             if pos.is_pacman[j]:
@@ -285,12 +223,10 @@ class EncoderContext(object):
         scared_n = np.minimum(pos.scared, 40) / 40.0
         carry_n = np.minimum(pos.carrying, 20) / 20.0
 
-        # ---- windows -----------------------------------------------------------------
         for k, centre in ((0, me), (1, mate)):
             other = mate if k == 0 else me
             cc = int(pos.agent_cell[centre])
             win, valid, wi, walls, centre_dist, depth, home, half_dist = self._windows[red][cc]
-            # planes are indexed [p][dy][dx]; our win is [dx][dy], so transpose at the end
             blk = out[k * WIN_PLANES * WIN * WIN:(k + 1) * WIN_PLANES * WIN * WIN]
             blk = blk.reshape(WIN_PLANES, WIN, WIN)
             blk[0] = walls
@@ -321,13 +257,10 @@ class EncoderContext(object):
             for pl, fld in ((14, nf), (16, ng), (17, npac), (18, nc)):
                 blk[pl] = np.where(valid, fld[wi], 1.0).T
 
-        # ---- coarse map ---------------------------------------------------------------
         bins, cids, tot = self._members[red]
         nbins = COARSE_W * COARSE_H
         has_tot, has_free, safe_tot, safe_free, walls, depth = self._coarse_static[red]
         mc = int(pos.agent_cell[me])
-        # encode.cpp tests `c == mc || c == mate_cell` per CELL, so two teammates standing on
-        # the same cell contribute 1, not 2 -- a sum would double-count them.
         mine_cells = np.zeros(self.n, np.float32)
         mine_cells[int(pos.agent_cell[me])] = 1.0
         mine_cells[int(pos.agent_cell[mate])] = 1.0
@@ -349,7 +282,6 @@ class EncoderContext(object):
             self._coarse_dist[distance_key] = distance
         base[6], base[7], base[8] = distance, walls, depth
 
-        # ---- scalars ------------------------------------------------------------------
         g = out[WINDOWS_SIZE + COARSE_SIZE:WINDOWS_SIZE + COARSE_SIZE + N_SCALARS]
         food_mine = int((pos.food & (self.red_half == red)).sum())
         food_theirs = int((pos.food & (self.red_half != red)).sum())
@@ -384,7 +316,7 @@ class EncoderContext(object):
 
         me_cell = int(pos.agent_cell[me])
         for s in range(NUM_AGENTS):
-            i = (me + s) % NUM_AGENTS                       # slot_agent(me, s)
+            i = (me + s) % NUM_AGENTS
             a_cell = int(pos.agent_cell[i])
             ared = bool(self.agent_is_red[i])
             q = g[N_GLOBAL + s * N_SLOT: N_GLOBAL + (s + 1) * N_SLOT]
@@ -409,8 +341,8 @@ class EncoderContext(object):
             q[2] = min(int(pos.scared[i]), 40) / 40.0
             q[3] = dnorm_scalar(d_cross)
             q[4] = dnorm_scalar(self._raw(me_cell, a_cell))
-            q[5] = float(nf_half[not ared][a_cell])   # food this agent can eat
-            q[6] = float(nc_half[not ared][a_cell])   # capsules this agent can eat
+            q[5] = float(nf_half[not ared][a_cell])
+            q[6] = float(nc_half[not ared][a_cell])
             q[7] = dnorm_scalar(dghost)
             q[8] = dnorm_scalar(dpac)
             q[9] = float(self.depth_n[a_cell])
@@ -430,19 +362,6 @@ class EncoderContext(object):
         return out
 
     def encode_batch(self, items, out=None):
-        """Encode several (pos, me, prev) triples into a (INPUT_SIZE, B) column matrix.
-
-        Columns, not rows: nn_infer's forward reduces over the input axis, so `(input, B)` keeps
-        that axis contiguous for both the single and batched shapes.
-
-        This is a LOOP, deliberately. The encoder's cost is ~100 numpy dispatches per state on
-        small arrays, and the per-plane work does not vectorise across states without gathering
-        each state's own window indices anyway. What batching buys is on the NET side, and only
-        at B >= 4 -- BLAS uses gemv at B=1 and switches to gemm at B>=2, which for this skinny
-        shape is SLOWER until the batch is large (measured: 0.56x at B=2, 0.67x at B=3, 1.10x at
-        B=4, 2.46x at B=16). So build batches from lockstep determinizations TIMES root
-        candidates, never from determinizations alone.
-        """
         b = len(items)
         if out is None or out.shape != (INPUT_SIZE, b):
             out = np.empty((INPUT_SIZE, b), np.float32)
@@ -464,18 +383,9 @@ class EncoderContext(object):
         return -1 if row.size == 0 else int(row.min())
 
     def _trap_margin(self, pos, i, ared, cell):
-        """features.cpp feat_trap_margin, scaled by 5 as encode.cpp does.
-
-            margin = min over ENEMY GHOSTS of danger-time to my door, minus (2*depth + 1)
-
-        where danger-time is the ghost's scared timer if it shares my pocket, else
-        max(distance-to-door, scared). Negative means an enemy can reach the door before I
-        could get in and back out -- the same worst-case inequality my_team's trap oracle uses.
-        INT_MAX (no enemy ghost at all) encodes as +5, i.e. fully safe.
-        """
         door = int(self.nearest_exit[cell])
         if door < 0:
-            return 1.0                       # (INT_MAX -> margin 5 -> q = 1.0)
+            return 1.0
         depth = int(self.trap_depth[cell])
         my_pocket = int(self.pocket_id[cell])
         min_time = None
@@ -496,12 +406,6 @@ class EncoderContext(object):
         return max(-5, min(5, m)) / 5.0
 
     def _d_cross(self, cell, ared, is_pac):
-        """features.cpp feat_d_cross: target_red = is_pacman ? red : !red.
-
-        A PACMAN is on enemy ground, so the crossing that matters is the way HOME. A GHOST is
-        already home, so the crossing that matters is the way OVER. Using the own half in both
-        cases makes every ghost read 0 and silently destroys the feature.
-        """
         target_red = ared if is_pac else (not ared)
         d = (self.dist_to_red if target_red else self.dist_to_blue)[cell]
         return -1 if d < 0 else int(d)

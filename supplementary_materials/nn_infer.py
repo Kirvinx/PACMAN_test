@@ -1,25 +1,3 @@
-"""numpy twin of sim/csrc/nn.cpp -- the forward pass the deployed agent runs.
-
-Contract (must match nn.hpp exactly):
-    h1 = relu(W1 x + b1);  h2 = relu(W2 h1 + b2) + h1;  h3 = relu(W3 h2 + b3);  heads on h3
-
-Measured facts this file is built around (all SINGLE-THREADED; the contest gives 1 core and
-multithreading is disqualifying, so the caller must cap BLAS threads BEFORE importing numpy):
-
-  * W1 is 82% of the forward -- 44 of 53 us. W2/W3/heads together are ~4 us. Cost scales
-    EXACTLY linearly with input size, so shrinking the encoder is the lever that matters.
-  * numpy does NOT skip zeros. The C++ NNUE sparse accumulator (nn.hpp:66) does not port:
-    fancy-indexing the nonzero rows measured ~9x SLOWER than a dense matmul, because the
-    gather copies. Stay dense.
-  * Preallocated `out=` buffers and in-place relu measured 0.97x -- no help; allocation is
-    noise next to streaming 4.6 MB. Kept simple instead.
-  * Weight LAYOUT is near-irrelevant on one core (the matrix is L3-resident): (hidden, input)
-    C-order 57 us vs (input, hidden) 50 us. An earlier 36x "layout effect" was an artifact of
-    20-thread BLAS thrashing a strided pattern, not a real single-core effect.
-
-Only 4 of the 8 heads are read during search (NN_HEAD_FOR_SEARCH in nn.hpp): policy, wdl,
-score, aux_ret. The rest are trunk-only auxiliaries and are never evaluated here.
-"""
 import array
 import base64
 import zlib
@@ -34,7 +12,6 @@ RET_BINS = np.arange(-40, 41, 2, dtype=np.float32)
 
 
 def load_embedded(mod):
-    """Decode the zlib+base64 blob written by train/export.py's to_py()."""
     raw = zlib.decompress(base64.b64decode("".join(mod.BLOB)))
     flat = np.frombuffer(raw, dtype=np.float32)
     out, off = {}, 0
@@ -54,7 +31,6 @@ def load_npz(path):
 
 
 def net_from_module(mod):
-    """A Net or an EntityNet from an embedded weights module."""
     arrays, version, chash = load_embedded(mod)
     config = getattr(mod, "ENTITY_CONFIG", None)
     return EntityNet(arrays, config, version, chash) if config else Net(arrays, version, chash)
@@ -71,7 +47,6 @@ def net_from_npz(path):
 
 
 class Net(object):
-    """Dense float32 forward. Arrays are [out, in], so every matmul is `W @ x`."""
 
     def __init__(self, arrays, encoder_version=0, config_hash=0):
         g = lambda k: np.ascontiguousarray(arrays[k], dtype=np.float32)
@@ -88,9 +63,6 @@ class Net(object):
 
     @staticmethod
     def _bias(z, b):
-        # x may be (input,) or (input, B). In the batched case the bias must broadcast down
-        # COLUMNS, so it needs an explicit trailing axis -- (256, B) + (256,) would try to
-        # align B against 256 and raise.
         return z + (b if z.ndim == 1 else b[:, None])
 
     def trunk(self, x):
@@ -99,7 +71,6 @@ class Net(object):
         return np.maximum(self._bias(self.W3 @ h2, self.b3), 0.0)
 
     def forward_raw(self, raw):
-        """From raw = W1 @ x + b1 (nn_first_layer.FirstLayer), one position."""
         h1 = np.maximum(raw, 0.0)
         h2 = np.maximum(self.W2 @ h1 + self.b2, 0.0) + h1
         h3 = np.maximum(self.W3 @ h2 + self.b3, 0.0)
@@ -110,12 +81,6 @@ class Net(object):
         return out
 
     def forward(self, x, legal_mask=None):
-        """x: (input_size,) or (input_size, B). Returns a dict of the four search heads.
-
-        Batching is the main lever left: W1 dominates and streams the same 4.6 MB whatever B
-        is, so a batch of 16 costs ~20.8 us/eval against 59.1 us alone. Pass columns, not rows
-        -- (input, B) keeps the reduction axis contiguous for both shapes.
-        """
         h3 = self.trunk(x)
         out = {}
         for name in SEARCH_HEADS:
@@ -128,7 +93,7 @@ class Net(object):
 
 
 N_TOKENS, N_FEATURES = 20, 24
-N_DIST, N_RACE = 17, 18                 # model_entity.py N_DIST_BUCKETS, N_RACE_BUCKETS
+N_DIST, N_RACE = 17, 18
 RACE_NONE = N_RACE - 1
 RACE_CLIP = 8
 N_AGENT = 4
@@ -138,7 +103,7 @@ _EDGES = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 16, 20, 25, 32)
 DIST_LUT = np.array([sum(1 for e in _EDGES if d >= e) - 1 for d in range(255)] + [N_DIST - 1], np.int64)
 
 
-_BRANCH_LIMIT = 16384      # entity-branch memo entries (~4.7 KB each: ~75 MB), cleared when full
+_BRANCH_LIMIT = 16384
 matmul = np.matmul
 add_reduce = np.add.reduce
 max_reduce = np.maximum.reduce
@@ -148,7 +113,6 @@ exp = np.exp
 
 
 def layer_norm(x, w, b):
-    """torch.nn.LayerNorm over the last axis: biased variance, eps 1e-5."""
     n = x.shape[-1]
     c = x - np.add.reduce(x, axis=-1, keepdims=True) / n
     var = np.add.reduce(c * c, axis=-1, keepdims=True) / n
@@ -156,13 +120,6 @@ def layer_norm(x, w, b):
 
 
 class EntityNet(Net):
-    """Net + the entity branch of train/nn/model_entity.py. Twin of EntityForward in sim/csrc/entity.cpp.
-
-        h1 = relu(l1 x) + proj(e)    h2 = relu(l2 h1) + h1    h3 = relu(l3 h2)    policy += move head
-
-    Only the valid tokens are computed. A masked token's attention weight is 0 as a key and the summary
-    zeroes it, so nothing it could produce is ever read. Token 0 is always valid in nn_tokens.py.
-    """
 
     def __init__(self, arrays, config, encoder_version=0, config_hash=0):
         Net.__init__(self, arrays, encoder_version, config_hash)
@@ -174,7 +131,6 @@ class EntityNet(Net):
         self.summary = config["summary"]
         self.shaw = bool(config["shaw"])
         self.slot_dim = int(config["slot_dim"])
-        # weights transposed once, so that a row matrix X maps to X @ Wt
         self.embed = [(g("embed%d.W" % t).T.copy(), g("embed%d.b" % t)) for t in range(5)]
         self.ln0 = (g("ln0.w"), g("ln0.b"))
         h = self.heads
@@ -187,15 +143,14 @@ class EntityNet(Net):
                      ln1=(g(p + "ln1.w"), g(p + "ln1.b")), ff1=(g(p + "ff1.W").T.copy(), g(p + "ff1.b")),
                      ff2=(g(p + "ff2.W").T.copy(), g(p + "ff2.b")), ln2=(g(p + "ln2.w"), g(p + "ln2.b")))
             if self.shaw:
-                rd, rr = g(p + "rel_dist"), g(p + "rel_race")     # (3, buckets, h, dh)
-                both = np.concatenate([rd, rr], axis=1)           # (3, N_DIST + N_RACE, h, dh)
-                b["Qt"] = both[0].transpose(1, 2, 0).copy()       # (h, dh, buckets)
+                rd, rr = g(p + "rel_dist"), g(p + "rel_race")
+                both = np.concatenate([rd, rr], axis=1)
+                b["Qt"] = both[0].transpose(1, 2, 0).copy()
                 b["Kt"] = both[1].transpose(1, 2, 0).copy()
-                b["V"] = both[2].transpose(1, 0, 2).copy()        # (h, buckets, dh)
-                # (Q_d + Q_r) . (K_d + K_r), per (distance bucket, race bucket), per head
-                qs = rd[0][:, None] + rr[0][None, :]              # (Nd, Nr, h, dh)
+                b["V"] = both[2].transpose(1, 0, 2).copy()
+                qs = rd[0][:, None] + rr[0][None, :]
                 ks = rd[1][:, None] + rr[1][None, :]
-                b["pair"] = np.add.reduce(qs * ks, axis=-1).transpose(2, 0, 1).copy()   # (h, Nd, Nr)
+                b["pair"] = np.add.reduce(qs * ks, axis=-1).transpose(2, 0, 1).copy()
             self.blocks.append(b)
         self.slot = None
         if self.summary == "slots":
@@ -210,11 +165,10 @@ class EntityNet(Net):
             self.move_scale = np.float32(np.sqrt(np.float32(self.d)))
 
     def _geometry(self, mask, dtok):
-        """Valid token ids, and the bucket indices / additive bias between them."""
         v = np.flatnonzero(mask)
         if len(v) == 0 or v[0] != 0:
             raise ValueError("token 0 must be valid")
-        dt = np.asarray(dtok, np.int64)[v[:, None], v[None, :]]    # signed before the race subtraction
+        dt = np.asarray(dtok, np.int64)[v[:, None], v[None, :]]
         db = DIST_LUT[dt]
         me_row = dt[:1]
         rb = np.clip(dt - me_row, -RACE_CLIP, RACE_CLIP) + RACE_CLIP
@@ -225,7 +179,6 @@ class EntityNet(Net):
         return v, db, rb, tv, bias
 
     def branch(self, feats, mask, dtok):
-        """-> (e, final valid tokens, valid ids). feats (20, 24), mask (20,), dtok (20, 20)."""
         v, db, rb, tv, bias = self._geometry(mask, dtok)
         n = len(v)
         d, H, dh = self.d, self.heads, self.dh
@@ -234,23 +187,23 @@ class EntityNet(Net):
         for t in range(5):
             where = np.flatnonzero(tv == t)
             if len(where):
-                a, c = where[0], where[-1] + 1            # types are contiguous
+                a, c = where[0], where[-1] + 1
                 Wt, b = self.embed[t]
                 x[a:c] = F[a:c] @ Wt + b
         x = layer_norm(x, *self.ln0)
         for B in self.blocks:
             Wt, b = B["qkv"]
             qkv = (x @ Wt + b).reshape(n, 3, H, dh)
-            q = qkv[:, 0].transpose(1, 0, 2)              # (h, n, dh)
+            q = qkv[:, 0].transpose(1, 0, 2)
             k = qkv[:, 1].transpose(1, 0, 2)
             val = qkv[:, 2].transpose(1, 0, 2)
-            logit = q @ k.transpose(0, 2, 1)              # (h, n, n)
+            logit = q @ k.transpose(0, 2, 1)
             if self.shaw:
                 hi = np.arange(H)[:, None, None]
                 ii = np.arange(n)[None, :, None]
                 jj = np.arange(n)[None, None, :]
-                qK = q @ B["Kt"]                          # (h, n, buckets): q_i . K_b
-                kQ = k @ B["Qt"]                          # (h, n, buckets): k_j . Q_b
+                qK = q @ B["Kt"]
+                kQ = k @ B["Qt"]
                 rc = rb + N_DIST
                 logit = (logit + qK[hi, ii, db[None]] + qK[hi, ii, rc[None]] + kQ[hi, jj, db[None]]
                          + kQ[hi, jj, rc[None]] + B["pair"][hi, db[None], rb[None]])
@@ -285,7 +238,6 @@ class EntityNet(Net):
         return self.forward_raw(self.W1 @ x + self.b1, feats, mask, dtok, heads)
 
     def forward_raw(self, raw, feats=None, mask=None, dtok=None, heads=SEARCH_HEADS):
-        """From raw = W1 @ x + b1 (nn_first_layer.FirstLayer)."""
         e, tok, v = self.branch(feats, mask, dtok)
         W, b = self.proj
         h1 = np.maximum(raw, 0.0) + (W @ e + b)
@@ -313,17 +265,6 @@ class EntityNet(Net):
 
 
 class EntityEvaluator(object):
-    """EntityNet.forward_raw + head_values for the search: the same math, arranged for few NumPy calls. Tested against
-    EntityNet in sim/tests/test_entity_evaluator.py (only the rounding differs). What changes:
-
-      - maze tables instead of per-position lookups: DB[a, b] is the distance bucket of a cell pair;
-      - the additive attention terms that only depend on the buckets are one precomputed table per block,
-        P[h, joint bucket] = pair / sqrt(dh) + dist_bias + race_bias, so one lookup replaces three;
-      - rows after the agents have the single "none" race bucket, so race is only looked up on the 4 agent rows
-        when building the buckets. (Using that in the relation matmuls too was measured 9.6% SLOWER: the smaller
-        lookups save less than the extra NumPy calls cost.)
-      - the search heads are one stacked matrix, and expectations are dot products of unnormalised weights.
-    """
 
     def __init__(self, net, tokens):
         self.net = net
@@ -352,8 +293,8 @@ class EntityEvaluator(object):
         self.RB = RET_BINS
         self.nb = N_DIST + N_RACE
         self.embed = net.embed
-        self._branch = {}                 # (float32 token bytes, cells, slots) -> (proj.W @ e, move keys); see evaluate
-        self._pre = {}                    # token-builder inputs -> (proj.W @ e, move keys, slots, move count)
+        self._branch = {}
+        self._pre = {}
 
     def _base(self, n):
         v = self._bases.get(n)
@@ -372,15 +313,7 @@ class EntityEvaluator(object):
         return t
 
     def evaluate(self, raw, pos, me):
-        """-> (policy logits in view order as a list of 5 floats, [P_win, P_draw, P_loss, E[score], E[ret]]).
-
-        2026-11-13: the entity branch is memoised. It reads only the tokens (their float32 features, cells and
-        slots), not the move history, score or route inputs that make most evaluation-cache misses differ, and ~70%
-        of branch inputs in a search repeat. The memo holds the projected summary proj.W @ e and the move tokens'
-        pointer keys; the trunk and the pointer query are recomputed from this position's first layer, with the same
-        operations."""
         net = self.net
-        # first level: the inputs of the token builder, so a hit skips building and serialising the tokens too
         pre = self._token_inputs(pos, me) if pos.lists is not None else None
         hit = self._pre.get(pre) if pre is not None else None
         if hit is None:
@@ -414,7 +347,6 @@ class EntityEvaluator(object):
                 ml = (matmul(mk, matmul(Wq, h3) + bq) / net.move_scale).tolist()
             for j in range(n_moves):
                 policy[v[N_AGENT + j] - MOVE_SLOTS[0]] += ml[j]
-        # heads: wdl 5..8, score 8..49, aux_ret 49..90 (SEARCH_HEADS order); score and return share the row-wise steps
         w0 = out[5:8]
         w0 = exp(w0 - w0.max())
         sr = out[8:90].reshape(2, 41)
@@ -426,9 +358,6 @@ class EntityEvaluator(object):
         return policy, [pw / z, pd / z, pl / z, float(s.dot(self.SB) / add_reduce(s)), float(r.dot(self.RB) / add_reduce(r))]
 
     def _token_inputs(self, pos, me):
-        """Everything nn_tokens.build_valid reads, as a key: the acting agent, the agents' (cell, pacman, scared,
-        carrying, returned), the food and capsule vectors, and -- the only use of the clock -- each pacman's
-        clipped time margin (computed as build_valid computes it)."""
         lists = pos.lists
         cells, pac = lists[0], lists[1]
         tl = pos.timeleft
@@ -445,9 +374,6 @@ class EntityEvaluator(object):
         return (me, lists, pos.food.tobytes(), pos.capsule.tobytes(), tuple(margins))
 
     def _entity_branch(self, fa, cells, v, counts):
-        """The attention branch from the tokens -> (summary e, move-token pointer keys or None). The arithmetic of
-        the 2026-11-05 evaluator, with np.matmul for @. Returns the summary already projected (proj.W @ e, the same
-        product the trunk computed); the proj bias is still added separately in evaluate."""
         net = self.net
         d, H, dh = net.d, net.heads, net.dh
         n = len(v)
@@ -456,7 +382,6 @@ class EntityEvaluator(object):
         Dc, nb = self.Dc, self.nb
         tc = t[:, None]
         db = self.DB[tc, t]
-        # race buckets: agent rows from the table, all other rows "none"
         rb = np.empty((n, n), np.int64)
         rb.fill(RACE_NONE)
         dt = Dc[tc[:N_AGENT], t]
@@ -467,7 +392,6 @@ class EntityEvaluator(object):
         rc = rb + N_DIST
         pi = (db * N_RACE + rb) + self.Hoff
         T = self._type_bias(v)
-        # embedding, per contiguous run of one token type
         x = np.empty((n, d), np.float32)
         a = 0
         emb = self.embed
@@ -517,13 +441,12 @@ class EntityEvaluator(object):
             x = c / sqrt(add_reduce(c * c, 1, None, None, True) / d + 1e-5) * lw + lb
             Wt, b = B["ff1"]
             u = matmul(x, Wt) + b
-            u[u < 0] = 0.0                          # masked, as before: keeps -0.0 (np.maximum would make it +0.0)
+            u[u < 0] = 0.0
             Wt, b = B["ff2"]
             y = x + matmul(u, Wt) + b
             lw, lb = B["ln2"]
             c = y - add_reduce(y, 1, None, None, True) / d
             x = c / sqrt(add_reduce(c * c, 1, None, None, True) / d + 1e-5) * lw + lb
-        # summary
         if net.summary == "mean":
             e = np.concatenate((x[0], add_reduce(x, axis=0) / np.float32(n)))
         else:
@@ -554,8 +477,6 @@ def softmax(z, axis=0):
 
 
 def head_values(out):
-    """Scalar expectations from the categorical heads, as mcts.hpp's N_HEADVALS expects:
-    [P_win, P_draw, P_loss, E[score], E[ret]]."""
     wdl = softmax(out["wdl"], axis=0)
     score = softmax(out["score"], axis=0)
     ret = softmax(out["aux_ret"], axis=0)

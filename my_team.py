@@ -1,24 +1,5 @@
-"""Contest agent, TRUE-STATE rules: full state -> numpy Gumbel search -> action.
-
-solution3_TRUESTATE (2026-10-28, RULES_UPDATE.md): agents may play on the true state, so there is
-no belief tracker, no sampled world and no determinization. `observation_function` passes the
-engine's full deep copy through instead of `make_observation` (which hides distant enemies and adds
-sonar noise); if the engine itself stops hiding enemies, the hook is a harmless no-op.
-
-Constraints this file is written against (CONTEST):
-  Python 3.8-safe, numpy only, ONE core (multithreading is disqualifying), 1 s/move warning with
-  the 3rd forfeiting, 3 s hard, 15 s startup. Only my_team.py + supplementary_materials ship.
-
-Default (2026-11-12): embedded 5-net average avg_0659_0663 (data28; 512 wide, entity attention, encoder v9),
-RET_CARRY 0.5, route tie-break off, full move history, 256 simulations, noise off, 0.65 s soft deadline, and the
-"weight 0.5" search: score weight 0.4, return weight 1.04, q-floor 0.4 (IDEAS.md 20.3; exactly win/loss weight 0.5
-with the original 0.2 / 0.52 / 0.2, by the scale identity of the Q transform).
-"""
 import os
 
-# MUST precede numpy: OpenBLAS defaults to one thread per core, and multithreading is
-# disqualifying. It also distorts timing badly -- thousands of tiny BLAS calls against a
-# 20-thread pool spin-wait across every core.
 for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
            "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
     os.environ[_v] = "1"
@@ -40,30 +21,16 @@ from supplementary_materials.nn_eval_cache import EvalCache
 from supplementary_materials.nn_history import HistoryTracker, MODES as HISTORY_MODES
 from supplementary_materials.topology import MapTopologyAnalyzer
 
-MOVE_BUDGET = float(os.environ.get("NN_MOVE_BUDGET", "0.65"))   # target, inside the 1 s warning
-# Past ~256 extra depth stopped paying (gen_0215: .302 at 256 sims, .290 at 512).
+MOVE_BUDGET = float(os.environ.get("NN_MOVE_BUDGET", "0.65"))
 N_SIMS = int(os.environ.get("NN_SIMS", "256"))
 Q_FLOOR = float(os.environ.get("NN_Q_FLOOR", "0.4"))
-# Search utility u = (p_win - p_loss) + LAMBDA * score/40 + MU * ret/40. 0.4 / 1.04 with Q_FLOOR 0.4 = the confirmed
-# "win/loss weight 0.5" setting (+0.10 +- 0.03 points per game over 0.2 / 0.52 / 0.2 on fresh games, C++ arms).
 LAMBDA = float(os.environ.get("NN_LAMBDA", "0.4"))
 MU = float(os.environ.get("NN_MU", "1.04"))
-# Points-aware draw penalty (2026-11-14, gumbel_search.SearchConfig.draw_weight): each team compares moves with
-# U = Z - DRAW_WEIGHT * P_draw, the draw term never negated. 1/3 matches the contest's 3/1/0 points at win/loss
-# weight 1. DEPLOYED 2026-11-15: full elo6 panel (8,400 paired games) +1.2 +- 0.3 win points over 0, losses flat,
-# +3.4 on deep-food maps; 100 NumPy games vs my_team 94-1-5 vs 91-4-5. NN_DRAW_WEIGHT=0 restores the old search.
 DRAW_WEIGHT = float(os.environ.get("NN_DRAW_WEIGHT", "0.3333333333"))
 WEIGHTS_MODULE = os.environ.get("NN_WEIGHTS_MODULE", "")
-# Carry shaping the net was TRAINED with (material.hpp RET_CARRY / PACSIM_RET_CARRY): 0.5 for
-# data21+ nets, including the default 5-net average avg_0659_0663.
 RET_CARRY = float(os.environ.get("NN_RET_CARRY", "0.5"))
-# Route tie-break at the root (port of netteam/net_team.py NET_ROUTE_TIEBREAK /
-# NET_TIEBREAK_PACONLY): among visited root moves whose utility is within eps of the best, play
-# the one that progresses most along this agent's route plan. 0 = off, the default since 2026-11-06
-# (800 games vs my_team: off +0.049 +- 0.014 score over 0.05 on the same maps).
 ROUTE_TIEBREAK = float(os.environ.get("NN_ROUTE_TIEBREAK", "0"))
 TIEBREAK_PACONLY = os.environ.get("NN_TIEBREAK_PACONLY", "1") == "1"
-# Whose move history the search starts from (nn_history.py): full = all four, as in training; team = own team only.
 HISTORY = os.environ.get("NN_HISTORY", "full")
 if HISTORY not in HISTORY_MODES:
     raise ValueError("NN_HISTORY must be one of %s" % (HISTORY_MODES,))
@@ -79,7 +46,6 @@ def create_team(first_index, second_index, is_red, first="NNAgent", second="NNAg
 
 
 class _TeamCtx(object):
-    """Built once per game and shared by both agents."""
 
     def __init__(self, agent, game_state):
         self.encoder = _build_encoder(game_state, agent)
@@ -88,12 +54,11 @@ class _TeamCtx(object):
         self.history = HistoryTracker([game_state.get_initial_agent_position(i) for i in range(4)],
                                       game_state.data.timeleft)
         self.prev = self.history.prev
-        # Fallback only (see NNAgent._world): last cell each agent was seen on.
         self.last_seen = dict((i, tuple(game_state.get_initial_agent_position(i)))
                               for i in range(4))
         self.warned = False
-        self.inference = {}        # shared by both agents: first layer, tokens, entity evaluator and their memos
-        self.fallbacks = 0         # moves that fell back after an exception; tests require 0
+        self.inference = {}
+        self.fallbacks = 0
 
 
 def _load_net():
@@ -132,8 +97,6 @@ def _build_encoder(game_state, agent):
         total_food=len(game_state.get_red_food().as_list())
         + len(game_state.get_blue_food().as_list()),
         xy=np.array(cells, np.int32),
-        # trap geometry for the per-slot trap_margin scalar (q[11]), which is nonzero on ~88%
-        # of agent-slots -- omitting it zeroes a trained input almost always.
         pocket_id=np.array([topo.pocket_id.get(c, -1) for c in cells], np.int32),
         pocket_exits=[[idx[e] for e in ex if e in idx] for ex in topo.pocket_exits])
     ctx.index = idx
@@ -143,9 +106,6 @@ def _build_encoder(game_state, agent):
 class NNAgent(CaptureAgent):
 
     def observation_function(self, game_state):
-        """True-state rules: keep the full state. capture.py hands this method its own deep copy
-        (game.py: `agent.observation_function(self.state.deep_copy())`), so nothing is shared
-        with the engine. The stock CaptureAgent version returns make_observation(index)."""
         return game_state
 
     def register_initial_state(self, game_state):
@@ -158,10 +118,6 @@ class NNAgent(CaptureAgent):
             ctx = _TeamCtx(self, game_state)
             shared["ctx"] = ctx
         self.ctx = ctx
-        # No full garbage collections during the game. The evaluation cache and memos hold ~800,000 containers, and
-        # scanning them paused a move for 0.31 s on a fast core (53 times per game, 6 s in all), over 1 s at contest
-        # speed: that forfeited a game. They hold no cycles: a full collection at the end of a game frees almost
-        # nothing, so nothing accumulates. Young collections stay on (2 ms at worst). Stock engine untouched.
         gc.collect()
         gc.freeze()
         gc.set_threshold(700, 10, 1 << 30)
@@ -173,7 +129,6 @@ class NNAgent(CaptureAgent):
         self._game.ctx_index = ctx.encoder.index
         self._game._assumed = {}
         self._last_prior_action = "Stop"
-        # warm the net and the encoder so the first real move is not the slow one
         try:
             self._game.begin_search(game_state, self.index)
             self._game.evaluate(game_state, self.index, self.ctx.prev)
@@ -187,8 +142,6 @@ class NNAgent(CaptureAgent):
         try:
             name = self._choose(game_state, t0, legal)
         except Exception:
-            # O(ms) fallback. TimeoutFunctionException must NOT be swallowed -- the contest
-            # raises it inside our frame and expects it to propagate.
             if _is_timeout(self):
                 raise
             self.ctx.fallbacks += 1
@@ -201,8 +154,6 @@ class NNAgent(CaptureAgent):
         return name
 
     def _record_move(self, game_state, action):
-        """At search time prev[0] is the cell we occupied on our PREVIOUS turn, as in the C++, so the history moves on
-        only now, with the action really played (fallback included)."""
         p = game_state.get_agent_position(self.index)
         if p is None:
             return
@@ -210,8 +161,6 @@ class NNAgent(CaptureAgent):
         self.ctx.history.after_move(self.index, p, next_cell, game_state.data.timeleft)
 
     def _next_enemy_cell(self, game_state, action):
-        """Where the next enemy stands after our move: our move can send it back to its spawn. None if it is hidden
-        (the true-state hook was bypassed) or the engine refuses."""
         try:
             return game_state.generate_successor(self.index, action).get_agent_position((self.index + 1) % 4)
         except Exception:
@@ -220,12 +169,6 @@ class NNAgent(CaptureAgent):
             return None
 
     def _world(self, game_state):
-        """The state to search: the observation itself, which is complete under true-state rules.
-
-        Fallback only, for an engine that still hides enemies (the hook was bypassed): put each
-        hidden agent on the cell it was last seen on (spawn at the start) so the search can still
-        run, and say so once on stderr. Not a belief -- just enough to keep playing legally.
-        """
         ctx = self.ctx
         hidden = {}
         for i in range(4):
@@ -245,8 +188,6 @@ class NNAgent(CaptureAgent):
     def _choose(self, game_state, t0, legal):
         ctx = self.ctx
         world = self._world(game_state)
-        # lambda / mu_ret MUST match the evaluator that produced the value (ContestGame), or the backup rebuilds a
-        # different utility than the leaf reported (and terminals use lambda too).
         cfg = GS.SearchConfig(n_sims=N_SIMS, gumbel_noise=False, q_range_floor=Q_FLOOR,
                               lambda_score=LAMBDA, mu_ret=self._game.mu_ret,
                               deadline=t0 + MOVE_BUDGET, draw_weight=DRAW_WEIGHT)
@@ -265,11 +206,6 @@ class NNAgent(CaptureAgent):
         return name
 
     def _route_tiebreak(self, game_state, world, stats, action):
-        """netteam/net_team.py _route_tiebreak, on the numpy search's root statistics. util =
-        the mean backed-up utility per visited root move (C++: utility of root_child_heads); it is U, so it
-        includes the draw term when DRAW_WEIGHT is set;
-        progress = the v8 route features' per-action step toward this agent's route target
-        (f[5] = has a task, f[6 + view(a)] = +1 closer / 0 / -1 away)."""
         if TIEBREAK_PACONLY and not game_state.get_agent_state(self.index).is_pacman:
             return action
         if not stats.get("Q") or self._game.routes is None:

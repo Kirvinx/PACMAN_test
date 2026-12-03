@@ -1,13 +1,3 @@
-"""Entity tokens for the attention net: deployment twin of train/nn/entity_tokens.py (the reference, which
-sim/csrc/entity.cpp also matches). The result must be BIT-IDENTICAL to it: sim/tests/test_nn_tokens.py.
-
-Layout and features are documented in train/nn/entity_tokens.py. 20 tokens x 24 features, canonical view.
-
-Built with plain Python numbers and one final array, because a NumPy scalar read or write costs about 100 ns
-to 1 us and this runs for every evaluation. Every feature is computed in double and rounded once to float32 by
-that final array, as in the reference. What depends only on the maze is precomputed; what depends on the food
-is memoised per food layout, and within that per agent cell (food changes rarely inside a search).
-"""
 import numpy as np
 
 N_AGENT, N_MOVE, N_CAPSULE, N_FOOD, N_HOME = 4, 5, 4, 6, 1
@@ -20,7 +10,6 @@ DIST_CAP = 80
 DEPTH_CAP = 80
 NORTH, SOUTH, EAST, WEST, STOP = 0, 1, 2, 3, 4
 _DELTA = ((0, 1), (0, -1), (1, 0), (-1, 0), (0, 0))
-# view index -> engine action (encode.hpp view_action; an involution)
 _VIEW = {True: (NORTH, SOUTH, EAST, WEST, STOP), False: (SOUTH, NORTH, WEST, EAST, STOP)}
 _MEMO_LIMIT = 200000
 
@@ -33,12 +22,11 @@ def _delta(d1, d0):
 
 
 class _FoodEntry(object):
-    """What depends only on one team's view of one food layout."""
     __slots__ = ("cells", "nearest", "near", "order")
 
     def __init__(self, ctx, cells):
-        self.cells = cells                  # enemy-half food cells, ascending id (array)
-        self.order = {}                     # my cell -> the 6 food targets
+        self.cells = cells
+        self.order = {}
         if len(cells) == 0:
             self.nearest = [-1] * ctx.n
             self.near = {}
@@ -51,7 +39,6 @@ class _FoodEntry(object):
 
 
 class TokenContext(object):
-    """Everything fixed for one maze, read from the encoder's context (same cell ids)."""
 
     def __init__(self, enc):
         self.W, self.H, self.n = enc.W, enc.H, enc.n
@@ -67,7 +54,6 @@ class TokenContext(object):
         grid[xy[:, 0], xy[:, 1]] = np.arange(self.n)
         red_half = xy[:, 0] < self.W // 2
         self.red_half = red_half.tolist()
-        # distance normalisation as a table: DN[-1] (unreachable) is the last entry, 1.0
         top = int(self.D.max()) + 1
         self.DN = [min(d, DIST_CAP) / float(DIST_CAP) for d in range(top)] + [1.0]
         self.halfd = {}
@@ -76,7 +62,6 @@ class TokenContext(object):
             sub = self.D[:, tgt]
             best = np.where(sub < 0, 1 << 30, sub).min(1)
             self.halfd[red] = np.where(best >= 1 << 30, -1, best).tolist()
-        # neighbour per engine action, -1 for a wall
         nbr = np.full((self.n, 5), -1, np.int64)
         for a, (dx, dy) in enumerate(_DELTA):
             x, y = xy[:, 0] + dx, xy[:, 1] + dy
@@ -88,7 +73,6 @@ class TokenContext(object):
         depth_n = np.where(depth <= 0, 0.0, np.log1p(np.minimum(np.maximum(depth, 0), DEPTH_CAP))
                            / np.log1p(float(DEPTH_CAP)))
         in_trap = np.asarray(enc.in_trap, bool)
-        # the per-cell columns of the common block: 0 x, 1 y | 6 my half, 7 depth, 8 trap, 9 to my half, 10 degree
         self.head, self.tail = {}, {}
         wd, hd = float(max(self.W - 1, 1)), float(max(self.H - 1, 1))
         for red in (True, False):
@@ -103,7 +87,6 @@ class TokenContext(object):
                 tail.append((1.0 if mine else 0.0, float(depth_n[c]), 1.0 if in_trap[c] else 0.0,
                              self.DN[half[c]], float(degree[c])))
             self.head[red], self.tail[red] = head, tail
-        # my nearest home-border cell per (team, cell); -1 if none is reachable
         mid = self.W // 2
         self.home = {}
         for red in (True, False):
@@ -111,7 +94,7 @@ class TokenContext(object):
             homes = [-1] * self.n
             if len(bc):
                 sub = np.where(self.D[:, bc] < 0, 1 << 30, self.D[:, bc])
-                first = sub.argmin(1)                 # first minimum = smallest cell id: bc is ascending
+                first = sub.argmin(1)
                 for c in range(self.n):
                     if sub[c, first[c]] < 1 << 30:
                         homes[c] = int(bc[first[c]])
@@ -131,7 +114,6 @@ class TokenContext(object):
         return e
 
     def targets(self, entry, mc):
-        """The 6 food targets from cell mc: (cell, feature 11, feature 12), nearest first, ties by cell id."""
         t = entry.order.get(mc)
         if t is None:
             cells = entry.cells
@@ -146,7 +128,6 @@ class TokenContext(object):
         return t
 
     def dtok(self, tcell):
-        """(20, 20) uint8 maze distances between the tokens' cells, 255 for unreachable or masked; memoised."""
         v = self._dtok.get(tcell)
         if v is None:
             if len(self._dtok) >= _MEMO_LIMIT:
@@ -162,8 +143,6 @@ class TokenContext(object):
         return v
 
     def build_valid(self, pos, me):
-        """Tokens of agent `me` at Position `pos`, valid ones only: (flat list of n * 24 floats, their cells, their
-        slots, how many of each of the 5 types). Masked tokens are simply absent; slots stay in ascending order."""
         lists = pos.lists
         if lists is not None:
             cells, pac, scared, carry, ret = lists
@@ -178,7 +157,7 @@ class TokenContext(object):
         mc = cells[me]
         s0, s1, s2, s3 = me, (me + 1) % 4, (me + 2) % 4, (me + 3) % 4
         slots = (s0, s1, s2, s3)
-        dm, de1, dmt, de3 = Di[cells[s0]], Di[cells[s1]], Di[cells[s2]], Di[cells[s3]]   # row per slot's agent
+        dm, de1, dmt, de3 = Di[cells[s0]], Di[cells[s1]], Di[cells[s2]], Di[cells[s3]]
         halfd = self.halfd[red]
         head, tail = self.head[red], self.tail[red]
         ego = (1.0 if pac[me] else 0.0, (carry[me] if carry[me] < 20 else 20) / 20.0,
@@ -197,7 +176,6 @@ class TokenContext(object):
             out.extend(specific)
             out.extend(ego)
 
-        # ---- agents
         for s, i in enumerate(slots):
             c = cells[i]
             tcell.append(c)
@@ -214,7 +192,6 @@ class TokenContext(object):
                     (re if re < 40 else 40) / 40.0, 1.0 if ared != red else 0.0,
                     1.0 if c == self.start_cells[i] else 0.0, DN[dh], margin,
                     1.0 if s == 2 else 0.0, 1.0 if s == 0 else 0.0))
-        # ---- moves, view order
         entry = self.food_entry(pos.food, red)
         nearest = entry.nearest
         red_half = self.red_half
@@ -237,7 +214,6 @@ class TokenContext(object):
                      1.0 if (not mine and capsule[nc]) else 0.0,
                      _delta(d_next[nc], d0_next), _delta(d_last[nc], d0_last), _delta(halfd[nc], my_dh),
                      _delta(nearest[nc], my_df), 1.0 if nc in enemy_cells else 0.0, 1.0 if mine else 0.0))
-        # ---- capsules, layout order (an absent or unused slot stays masked)
         for j in range(N_CAPSULE):
             c = self.capsule_cells[j] if j < len(self.capsule_cells) else -1
             if c < 0 or not capsule[c]:
@@ -246,13 +222,11 @@ class TokenContext(object):
             slots_valid.append(9 + j)
             mine = red_half[c] == red
             row(c, (0.0 if mine else 1.0, 1.0 if mine else 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
-        # ---- food targets
         targets = self.targets(entry, mc)
         for r, (c, f11, f12) in enumerate(targets):
             tcell.append(c)
             slots_valid.append(13 + r)
             row(c, (f11, f12, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
-        # ---- home target
         c = self.home[red][mc]
         if c >= 0:
             tcell.append(c)
@@ -265,7 +239,6 @@ class TokenContext(object):
         return out, tcell, tuple(slots_valid), (4, nm, nc, nf, n - 4 - nm - nc - nf)
 
     def tokens(self, pos, me):
-        """The reference's output: feats (20, 24) float32, mask (20,) bool, dtok (20, 20) uint8, tcell (20,)."""
         rows, cells, valid, _counts = self.build_valid(pos, me)
         feats = np.zeros((N_TOKENS, N_FEATURES), np.float32)
         feats[list(valid)] = np.array(rows, np.float32).reshape(len(valid), N_FEATURES)

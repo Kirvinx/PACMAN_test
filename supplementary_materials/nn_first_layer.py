@@ -1,31 +1,15 @@
-"""The net's first layer, W1 x + b1, without building x or running the full dense matmul.
-
-W1 is the largest cost of the net: NumPy cannot skip zeros in `W1 @ x`, and a gather of the nonzero columns copies
-too much to win. But x has a structure a general kernel cannot see, so the sum splits into four kinds of terms:
-
-    kind          inputs                                               how
-    slow          window planes 0-4, 9-11, 14, 15, 18 (x2),            memoised: they depend only on (window, team,
-                  coarse planes 0, 1, 5, 7, 8                          centre cell, food, capsules), hit rate > 90%
-    per cell      coarse plane 6                                       memoised on (team, my cell)
-    one-hot       window planes 5, 6, 7, 8, 12, 13 (x2),               at most a few nonzero cells: add those columns
-                  coarse planes 2, 3, 4                                (memoised per cell for the coarse bins)
-    dense         window planes 16, 17 (x2), scalars, route            a normal matmul over 425 of the 4556 columns
-
-Same math as nn_encoder.encode + Net.forward; only the order of the float32 additions changes, so results agree
-within rounding (sim/tests/test_first_layer.py, which recovers x exactly by using an identity matrix as W1).
-"""
 import numpy as np
 
 from supplementary_materials import nn_encoder as NE
 
 WIN_AREA = NE.WIN * NE.WIN
-_LAYOUT_LIMIT = 4096     # food and capsule layouts seen; a game has at most a few hundred
+_LAYOUT_LIMIT = 4096
 NBINS = NE.COARSE_W * NE.COARSE_H
 WIN_SLOW = (0, 1, 2, 3, 4, 9, 10, 11, 14, 15, 18)
 WIN_ONE_HOT = (5, 6, 7, 8, 12, 13)
 WIN_DENSE = (16, 17)
 COARSE_SLOW = (0, 1, 5, 7, 8)
-_MEMO_LIMIT = 60000      # vectors over all memos: ~120 MB at hidden 512, well inside the contest's memory
+_MEMO_LIMIT = 60000
 
 
 def _plane(k, p):
@@ -41,7 +25,6 @@ def _coarse_cols(planes):
 
 
 class _FoodInfo(object):
-    """One team-independent view of a food or capsule layout: what the scalars and slow planes read."""
     __slots__ = ("on", "near", "near_list", "count")
 
     def __init__(self, ctx, mask, kind):
@@ -57,14 +40,12 @@ class FirstLayer(object):
         self.b1 = b1
         self.W1 = W1
         self.hidden = W1.shape[0]
-        # dense block: window planes 16, 17 per window, scalars, route
         self.o_scalars = 4 * WIN_AREA
         self.o_route = self.o_scalars + NE.N_SCALARS
         dense = np.concatenate([_win_cols(0, WIN_DENSE), _win_cols(1, WIN_DENSE),
                                 np.arange(NE.WINDOWS_SIZE + NE.COARSE_SIZE, NE.INPUT_SIZE)])
         self.W_dense = W1[:, dense].copy()
         self._xd = np.zeros(len(dense), np.float32)
-        # one-hot window columns as rows: Wt[k, p, flat] = column of window k, plane WIN_ONE_HOT[p]
         cols = np.concatenate([_win_cols(k, WIN_ONE_HOT) for k in (0, 1)])
         self.Wt = W1[:, cols].T.copy()
         self.W_slow = [W1[:, _win_cols(k, WIN_SLOW)].copy() for k in (0, 1)]
@@ -73,10 +54,9 @@ class FirstLayer(object):
         self._slow = ({}, {})
         self._cslow = {}
         self._c6 = {}
-        self._cell = {}                  # (plane, team, cell) -> first-layer vector of that cell's coarse bins
-        self._ids = {}                   # layout bytes -> small int
-        self._info = {}                  # (kind, id) -> _FoodInfo
-        # per-cell lookups as plain Python data
+        self._cell = {}
+        self._ids = {}
+        self._info = {}
         self.xs, self.ys = ctx.xy[:, 0].tolist(), ctx.xy[:, 1].tolist()
         self.Di = np.asarray(ctx.D, np.int64).tolist()
         self.red_team = [bool(r) for r in ctx.agent_is_red]
@@ -93,9 +73,8 @@ class FirstLayer(object):
         self.g12 = min(ctx.total_food, 100) / 100.0
         self.need = (ctx.total_food - 2 * NE.MIN_FOOD + 1) // 2
         self.DN = [min(d, NE.DIST_CAP) / float(NE.DIST_CAP) for d in range(int(np.max(ctx.D)) + 1)] + [1.0]
-        # dnorm with one more column, 1.0, which is what a wall cell reads in a window's distance plane
         self.dn_ext = np.concatenate([ctx.dnorm_D, np.ones((ctx.n, 1), np.float32)], axis=1)
-        self._flat = {}                  # (team, centre) -> window cells in input order, wall = n
+        self._flat = {}
         self._cell_bins = {}
         for red in (True, False):
             bins, cids, _tot = ctx._members[red]
@@ -106,8 +85,6 @@ class FirstLayer(object):
         self._ones = np.ones(WIN_AREA, np.float32)
 
     def clear_layout_memos(self):
-        """Everything keyed on a layout id goes together, ids included, so no id can outlive its entries. What
-        depends only on the maze stays."""
         self._slow[0].clear()
         self._slow[1].clear()
         self._cslow.clear()
@@ -115,7 +92,6 @@ class FirstLayer(object):
         self._info.clear()
         self.ctx.reset_cache()
 
-    # ---- memo keys
     def _layout_id(self, mask):
         b = mask.tobytes()
         i = self._ids.get(b)
@@ -129,9 +105,7 @@ class FirstLayer(object):
             info = self._info[(kind, i)] = _FoodInfo(self.ctx, mask, kind)
         return info
 
-    # ---- the memoised terms
     def _window_slow(self, k, red, cc, food, cap):
-        """W_slow[k] @ (the slow planes of window k at centre cc)."""
         ctx = self.ctx
         win, valid, wi, walls, centre_dist, depth, home, half_dist = ctx._windows[red][cc]
         x = np.empty((len(WIN_SLOW), NE.WIN, NE.WIN), np.float32)
@@ -149,7 +123,6 @@ class FirstLayer(object):
         return self.W_slow[k] @ x.ravel()
 
     def _coarse_slow(self, red, food, cap):
-        """Food, capsule and wall densities and trap depth: nothing here reads an agent."""
         ctx = self.ctx
         bins, cids, _tot = ctx._members[red]
         has_tot, _has_free, safe_tot, _safe_free, walls, depth = ctx._coarse_static[red]
@@ -168,7 +141,6 @@ class FirstLayer(object):
         return self.W_coarse6 @ np.where(has_free, sums / safe_free, 1.0).astype(np.float32)
 
     def _coarse_cell(self, plane, red, cell):
-        """First-layer vector of one occupied cell in a coarse occupancy plane."""
         key = (plane, red, cell)
         v = self._cell.get(key)
         if v is None:
@@ -190,7 +162,6 @@ class FirstLayer(object):
         return v
 
     def _field(self, targets, flat):
-        """Window plane of dnorm(nearest target): targets are enemy cells, at most two."""
         if not targets:
             return self._ones
         row = self.dn_ext[targets[0]][flat]
@@ -198,9 +169,7 @@ class FirstLayer(object):
             row = np.minimum(row, self.dn_ext[targets[1]][flat])
         return row
 
-    # ---- the whole layer
     def compute(self, pos, me, prev, route=None):
-        """W1 @ encode(pos, me, prev, route=route) + b1 (float32, hidden,)."""
         if len(self._slow[0]) + len(self._slow[1]) + len(self._cslow) >= _MEMO_LIMIT or len(self._ids) >= _LAYOUT_LIMIT:
             self.clear_layout_memos()
         lists = pos.lists
@@ -219,7 +188,6 @@ class FirstLayer(object):
         cid = self._layout_id(pos.capsule)
         food = self._info.get(("food", fid)) or self._layout("food", pos.food, fid)
         cap = self._info.get(("capsule", cid)) or self._layout("capsule", pos.capsule, cid)
-        # ---- memoised terms
         s0, s1 = self._slow
         key = (red, mc, fid, cid)
         a = s0.get(key)
@@ -237,11 +205,10 @@ class FirstLayer(object):
         d = self._c6.get(key)
         if d is None:
             d = self._c6[key] = self._coarse_me(red, mc)
-        # ---- enemies: the first ghost and the first pacman on a cell count (encoder eg_cell / ep_cell)
         e0, e1 = self.enemies[red]
         c0, c1 = cells[e0], cells[e1]
         p0, p1 = pac[e0], pac[e1]
-        ghosts, pacs = [], []            # (cell, agent), first of a cell only
+        ghosts, pacs = [], []
         if p0:
             pacs.append((c0, e0))
         else:
@@ -251,11 +218,9 @@ class FirstLayer(object):
                 pacs.append((c1, e1))
         elif p0 or c1 != c0:
             ghosts.append((c1, e1))
-        # ---- dense block
         xd = self._xd
         hard = [g[0] for g in ghosts if scared[g[1]] == 0]
         hunted = [p[0] for p in pacs]
-        # a second ghost on the same cell is dropped above, but counts for the distance field if the first is scared
         if not p0 and not p1 and c0 == c1 and scared[e0] != 0 and scared[e1] == 0:
             hard = [c1]
         f0, f1 = self._flat_cells(red, mc), self._flat_cells(red, mt)
@@ -274,7 +239,6 @@ class FirstLayer(object):
         h += b
         h += c
         h += d
-        # ---- one-hot windows
         xs, ys = self.xs, self.ys
         Wt = self.Wt
         for k, centre, other in ((0, me, mate), (1, mate, me)):
@@ -289,17 +253,17 @@ class FirstLayer(object):
                 return dy * 9 + dx if 0 <= dx < 9 and 0 <= dy < 9 else -1
             o = at(cells[other])
             if o >= 0:
-                h += Wt[base + o]                       # plane 5: the other centre agent
+                h += Wt[base + o]
             for cell, j in ghosts:
                 o = at(cell)
                 if o >= 0:
                     if scared[j] == 0:
-                        h += Wt[base + 81 + o]          # plane 6: enemy ghost
-                    else:                               # plane 7: scared enemy ghost
+                        h += Wt[base + 81 + o]
+                    else:
                         h += ((scared[j] if scared[j] < 40 else 40) / 40.0) * Wt[base + 162 + o]
             for cell, j in pacs:
                 o = at(cell)
-                if o >= 0:                              # plane 8: enemy pacman, by what it carries
+                if o >= 0:
                     h += (0.5 + 0.5 * ((carry[j] if carry[j] < 20 else 20) / 20.0)) * Wt[base + 243 + o]
             hist = prev[centre]
             if hist[0] >= 0 and hist[1] >= 0:
@@ -307,14 +271,13 @@ class FirstLayer(object):
                 if g >= 0:
                     o = at(int(g))
                     if o >= 0:
-                        h += Wt[base + 324 + o]         # plane 12: where the centre agent stood
+                        h += Wt[base + 324 + o]
             if hist[2] >= 0 and hist[3] >= 0:
                 g = self.ctx.grid[hist[2], hist[3]]
                 if g >= 0:
                     o = at(int(g))
                     if o >= 0:
-                        h += Wt[base + 405 + o]         # plane 13: and before that
-        # ---- one-hot coarse occupancy: plane 2 mine, 3 enemy ghost, 4 enemy pacman (per cell, not per agent)
+                        h += Wt[base + 405 + o]
         cell = self._coarse_cell
         h += cell(2, red, mc)
         if mt != mc:
@@ -326,7 +289,6 @@ class FirstLayer(object):
         return h
 
     def _scalars(self, cells, pac, scared, carry, ret, me, mate, red, food, cap, pos):
-        """nn_encoder.encode's scalar block, as one list. Same values: each is computed in double as there."""
         team = self.red_team
         ret_mine = ret_theirs = 0
         mine_scared = theirs_scared = False
@@ -387,7 +349,6 @@ class FirstLayer(object):
         return out
 
     def _trap_margin(self, cells, pac, scared, ared, cell):
-        """nn_encoder._trap_margin on plain lists."""
         door = self.exit[cell]
         if door < 0:
             return 1.0
