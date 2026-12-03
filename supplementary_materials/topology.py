@@ -4,6 +4,7 @@ from collections import deque
 class MapTopologyAnalyzer:
 
     def __init__(self, walls):
+        # Analyse the maze: junctions, dead ends, articulation points and traps.
         self.walls = walls
         self.width, self.height = walls.width, walls.height
 
@@ -34,20 +35,25 @@ class MapTopologyAnalyzer:
 
 
     def is_articulation_tile(self, pos):
+        # True if the cell is an articulation point.
         return pos in self.articulation_nodes
 
     def is_junction(self, pos):
+        # True if the cell is a junction.
         return pos in self.junction_nodes
 
     def is_in_trap_region(self, pos):
+        # True if the cell is inside a dead-end region.
         pocket = self.pocket_id.get(pos)
         return pocket is not None and pocket in self.off_pockets
 
     def trap_depth(self, pos):
+        # Steps from the cell to the exit of its dead-end region.
         return self.pocket_risk_dist.get(pos, 0)
 
 
     def _build_grid_graph(self):
+        # Build the cell graph and find junctions and dead ends.
         for x in range(self.width):
             for y in range(self.height):
                 if self.walls[x][y]:
@@ -78,6 +84,7 @@ class MapTopologyAnalyzer:
                 self.junction_nodes.add(pos)
 
     def _build_compressed_graph(self):
+        # Collapse corridors into edges between junctions and dead ends.
         entry_tiles = set()
         for j in self.junction_nodes:
             for nb in self.neighbors[j]:
@@ -112,11 +119,13 @@ class MapTopologyAnalyzer:
             self.compressed_adj[node] = [(nb, d) for nb, d in uniq.items()]
 
     def _compute_articulation_points(self):
+        # Find articulation points with Tarjan's algorithm.
         index, lowlink = {}, {}
         current = [0]
         self.articulation_nodes = set()
 
         def dfs(u, parent=None):
+            # Depth-first search that tracks low-link values.
             index[u] = lowlink[u] = current[0]
             current[0] += 1
             child_count, is_art = 0, False
@@ -149,6 +158,7 @@ class MapTopologyAnalyzer:
         self._prune_nested_articulations_on_compressed()
 
     def _prune_nested_articulations_on_compressed(self):
+        # Keep only articulation points on the main component.
         if not self.articulation_nodes:
             return
 
@@ -194,14 +204,17 @@ class MapTopologyAnalyzer:
 
 
     def _find_main_component_id(self, components):
+        # Pick the main component (symmetric and on both halves).
         mid_x = (self.width - 1) / 2.0
 
         def spans_both_sides(nodes):
+            # True if the cells reach both halves of the map.
             left  = any(x < mid_x for x, y in nodes)
             right = any(x > mid_x for x, y in nodes)
             return left and right
 
         def rotate180(nodes):
+            # Cells rotated by 180 degrees.
             return {
                 (self.width - 1 - x, self.height - 1 - y)
                 for (x, y) in nodes
@@ -232,6 +245,7 @@ class MapTopologyAnalyzer:
         return max(range(len(components)), key=lambda i: len(components[i]))
 
     def _compute_pocket_regions(self):
+        # Group cells cut off by articulation points into pockets.
         visited = set()
         self.pocket_id, self.pockets, self.pocket_exits = {}, [], []
 
@@ -267,6 +281,7 @@ class MapTopologyAnalyzer:
             self.off_pockets = []
 
     def _compute_pocket_risks(self):
+        # Depth of each cell inside its pocket.
         self.pocket_risk_dist = {}
 
         for art in self.articulation_nodes:
@@ -301,6 +316,7 @@ class MapTopologyAnalyzer:
                     q.append(v)
 
     def _attach_doors_to_off_pockets(self):
+        # Add the door cell to each pocket it opens.
         if not self.off_pockets:
             return
 

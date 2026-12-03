@@ -22,6 +22,7 @@ class Leaf(object):
     __slots__ = ('positions', 'carrying', 'food', 'needed')
 
     def __init__(self, positions, carrying, food, needed):
+        # Teammate positions, carried food, remaining food and food still needed.
         self.positions, self.carrying, self.food, self.needed = positions, carrying, food, needed
 
 
@@ -32,6 +33,7 @@ class FeatureGeometry:
 
     @classmethod
     def build(cls, maze):
+        # Neighbour cell of every cell for each action.
         sign = 1 if maze.red else -1
         destinations = []
         for x,y in maze.cells:
@@ -53,6 +55,7 @@ class RouteContext:
 
     @classmethod
     def build(cls, geometry, root, route_plan, initial_food_count):
+        # Check a route plan and store each teammate's food order.
         validate(geometry.maze, root)
         if initial_food_count < len(root.food)+sum(root.carrying):
             raise ValueError('initial food count is smaller than remaining plus carrying')
@@ -76,6 +79,7 @@ class RouteContext:
                    float(max(1, initial_food_count)), route_plan.finish_ply is not None, key)
 
     def encode(self, leaf, me_slot=0, disrupted=False):
+        # Route features (progress, distances, food left) for one position.
         if me_slot not in (0,1):
             raise ValueError('me_slot must be 0 or 1')
         maze, food = self.geometry.maze, leaf.food
@@ -131,4 +135,5 @@ class RouteContext:
         return tuple(values)
 
     def evaluation_key(self, state_key, me_slot=0, disrupted=False):
+        # Cache key for features under this route context.
         return (self.context_key, state_key, me_slot, bool(disrupted))

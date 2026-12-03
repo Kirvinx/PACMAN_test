@@ -18,17 +18,20 @@ MIN_FOOD = 2
 
 
 def dnorm(d):
+    # Normalise distances to [0, 1]; unreachable becomes 1.
     d = np.asarray(d)
     return np.where(d < 0, 1.0, np.minimum(d, DIST_CAP) / float(DIST_CAP)).astype(np.float32)
 
 
 def dnorm_scalar(d):
+    # Scalar version of dnorm.
     if d < 0:
         return 1.0
     return (d if d < DIST_CAP else DIST_CAP) / float(DIST_CAP)
 
 
 def depth_norm(d):
+    # Log-normalise trap depths to [0, 1].
     d = np.asarray(d)
     return np.where(d <= 0, 0.0,
                     np.log1p(np.minimum(np.maximum(d, 0), DEPTH_CAP)) / np.log1p(float(DEPTH_CAP))
@@ -42,6 +45,7 @@ class Position(object):
 
     def __init__(self, agent_cell, is_pacman, scared, carrying, returned,
                  food, capsule, score, timeleft):
+        # Compact game position used by the encoder.
         self.agent_cell = np.asarray(agent_cell, np.int32)
         self.is_pacman = np.asarray(is_pacman, bool)
         self.scared = np.asarray(scared, np.int32)
@@ -59,6 +63,7 @@ class EncoderContext(object):
     def __init__(self, width, height, wall_xy, dist, trap_depth, in_trap,
                  red_half, capsule_cells, start_cells, agent_is_red, total_food, xy,
                  pocket_id=None, pocket_exits=None):
+        # Precompute per-map tables (distances, windows, coarse grid) for encoding.
         self.W, self.H = int(width), int(height)
         self.xy = np.asarray(xy, np.int32)
         self.n = self.xy.shape[0]
@@ -155,6 +160,7 @@ class EncoderContext(object):
         self._out = np.zeros(INPUT_SIZE, np.float32)
 
     def _min_dist_to(self, targets):
+        # Distance from every cell to the nearest target cell.
         if len(targets) == 0:
             return np.full(self.n, -1, np.float32)
         sub = self.D[:, targets]
@@ -163,9 +169,11 @@ class EncoderContext(object):
         return np.where(np.isinf(m), -1.0, m).astype(np.float32)
 
     def cell_at(self, x, y):
+        # Cell index at (x, y).
         return int(self.grid[x, y])
 
     def _nearest_field(self, targets, key=None):
+        # Normalised nearest-target distance for every cell (cached).
         if key is not None and key in self._near_cache:
             return self._near_cache[key]
         if len(targets) == 0:
@@ -177,6 +185,7 @@ class EncoderContext(object):
         return v
 
     def _mask_field(self, mask, kind):
+        # Nearest-target field for a boolean cell mask (cached).
         key = (kind, mask.tobytes())
         cached = self._near_cache.get(key)
         if cached is not None:
@@ -184,9 +193,11 @@ class EncoderContext(object):
         return self._nearest_field(np.flatnonzero(mask), key)
 
     def reset_cache(self):
+        # Clear the cached distance fields.
         self._near_cache.clear()
 
     def encode(self, pos, me, prev, out=None, route=None):
+        # Encode a position for one agent into the network input vector.
         out = self._out if out is None else out
         out[:] = 0.0
         red = bool(self.agent_is_red[me])
@@ -362,6 +373,7 @@ class EncoderContext(object):
         return out
 
     def encode_batch(self, items, out=None):
+        # Encode several positions into a column matrix.
         b = len(items)
         if out is None or out.shape != (INPUT_SIZE, b):
             out = np.empty((INPUT_SIZE, b), np.float32)
@@ -372,10 +384,12 @@ class EncoderContext(object):
         return out
 
     def _raw(self, a, b):
+        # Maze distance between two cells, -1 if unreachable.
         d = self.D[a, b]
         return -1 if d < 0 else int(d)
 
     def _nearest_raw(self, c, targets):
+        # Distance from a cell to the nearest target, -1 if none.
         if len(targets) == 0:
             return -1
         row = self.D[c, targets]
@@ -383,6 +397,7 @@ class EncoderContext(object):
         return -1 if row.size == 0 else int(row.min())
 
     def _trap_margin(self, pos, i, ared, cell):
+        # How safely an agent can leave its dead-end before an enemy blocks it.
         door = int(self.nearest_exit[cell])
         if door < 0:
             return 1.0
@@ -406,6 +421,7 @@ class EncoderContext(object):
         return max(-5, min(5, m)) / 5.0
 
     def _d_cross(self, cell, ared, is_pac):
+        # Distance to the border on the side the agent is heading for.
         target_red = ared if is_pac else (not ared)
         d = (self.dist_to_red if target_red else self.dist_to_blue)[cell]
         return -1 if d < 0 else int(d)

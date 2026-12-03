@@ -12,6 +12,7 @@ RET_BINS = np.arange(-40, 41, 2, dtype=np.float32)
 
 
 def load_embedded(mod):
+    # Decode the base64/zlib weight blob into named arrays.
     raw = zlib.decompress(base64.b64decode("".join(mod.BLOB)))
     flat = np.frombuffer(raw, dtype=np.float32)
     out, off = {}, 0
@@ -25,18 +26,21 @@ def load_embedded(mod):
 
 
 def load_npz(path):
+    # Load weight arrays and metadata from an .npz file.
     z = np.load(path)
     meta = z["meta"]
     return {k: z[k] for k in z.files if k != "meta"}, int(meta[0]), int(meta[1])
 
 
 def net_from_module(mod):
+    # Build the network from an embedded-weights module.
     arrays, version, chash = load_embedded(mod)
     config = getattr(mod, "ENTITY_CONFIG", None)
     return EntityNet(arrays, config, version, chash) if config else Net(arrays, version, chash)
 
 
 def net_from_npz(path):
+    # Build the network from an .npz checkpoint.
     z = np.load(path)
     meta = z["meta"]
     arrays = {k: z[k] for k in z.files if k not in ("meta", "entity_config")}
@@ -49,6 +53,7 @@ def net_from_npz(path):
 class Net(object):
 
     def __init__(self, arrays, encoder_version=0, config_hash=0):
+        # Store the weights of the residual MLP and its output heads.
         g = lambda k: np.ascontiguousarray(arrays[k], dtype=np.float32)
         self.W1, self.b1 = g("l1.W"), g("l1.b")
         self.W2, self.b2 = g("l2.W"), g("l2.b")
@@ -63,14 +68,17 @@ class Net(object):
 
     @staticmethod
     def _bias(z, b):
+        # Add a bias to a single or batched pre-activation.
         return z + (b if z.ndim == 1 else b[:, None])
 
     def trunk(self, x):
+        # Run the MLP trunk on an encoded input.
         h1 = np.maximum(self._bias(self.W1 @ x, self.b1), 0.0)
         h2 = np.maximum(self._bias(self.W2 @ h1, self.b2), 0.0) + h1
         return np.maximum(self._bias(self.W3 @ h2, self.b3), 0.0)
 
     def forward_raw(self, raw):
+        # Run the network from a precomputed first-layer output.
         h1 = np.maximum(raw, 0.0)
         h2 = np.maximum(self.W2 @ h1 + self.b2, 0.0) + h1
         h3 = np.maximum(self.W3 @ h2 + self.b3, 0.0)
@@ -81,6 +89,7 @@ class Net(object):
         return out
 
     def forward(self, x, legal_mask=None):
+        # Run the full network, optionally masking illegal moves.
         h3 = self.trunk(x)
         out = {}
         for name in SEARCH_HEADS:
@@ -113,6 +122,7 @@ exp = np.exp
 
 
 def layer_norm(x, w, b):
+    # Layer normalisation over the last axis.
     n = x.shape[-1]
     c = x - np.add.reduce(x, axis=-1, keepdims=True) / n
     var = np.add.reduce(c * c, axis=-1, keepdims=True) / n
@@ -122,6 +132,7 @@ def layer_norm(x, w, b):
 class EntityNet(Net):
 
     def __init__(self, arrays, config, encoder_version=0, config_hash=0):
+        # Add the weights of the attention (entity) branch.
         Net.__init__(self, arrays, encoder_version, config_hash)
         g = lambda k: np.ascontiguousarray(arrays[k], dtype=np.float32)
         self.d, self.heads = int(config["d"]), int(config["heads"])
@@ -165,6 +176,7 @@ class EntityNet(Net):
             self.move_scale = np.float32(np.sqrt(np.float32(self.d)))
 
     def _geometry(self, mask, dtok):
+        # Distance, race and token-type attention biases for the valid tokens.
         v = np.flatnonzero(mask)
         if len(v) == 0 or v[0] != 0:
             raise ValueError("token 0 must be valid")
@@ -179,6 +191,7 @@ class EntityNet(Net):
         return v, db, rb, tv, bias
 
     def branch(self, feats, mask, dtok):
+        # Run the attention blocks over the entity tokens.
         v, db, rb, tv, bias = self._geometry(mask, dtok)
         n = len(v)
         d, H, dh = self.d, self.heads, self.dh
@@ -233,11 +246,13 @@ class EntityNet(Net):
         return e, x, v
 
     def forward(self, x, feats=None, mask=None, dtok=None, heads=SEARCH_HEADS):
+        # Full forward pass including the entity branch.
         if feats is None:
             raise ValueError("this net has the entity branch: forward needs the tokens")
         return self.forward_raw(self.W1 @ x + self.b1, feats, mask, dtok, heads)
 
     def forward_raw(self, raw, feats=None, mask=None, dtok=None, heads=SEARCH_HEADS):
+        # Forward pass from a first-layer output plus the entity branch.
         e, tok, v = self.branch(feats, mask, dtok)
         W, b = self.proj
         h1 = np.maximum(raw, 0.0) + (W @ e + b)
@@ -267,6 +282,7 @@ class EntityNet(Net):
 class EntityEvaluator(object):
 
     def __init__(self, net, tokens):
+        # Precompute lookup tables for fast entity-branch evaluation.
         self.net = net
         self.tokens = tokens
         D = tokens.D
@@ -297,6 +313,7 @@ class EntityEvaluator(object):
         self._pre = {}
 
     def _base(self, n):
+        # Cached index offsets for n tokens.
         v = self._bases.get(n)
         if v is None:
             H, nb = self.net.heads, self.nb
@@ -306,6 +323,7 @@ class EntityEvaluator(object):
         return v
 
     def _type_bias(self, v):
+        # Cached token-type bias for a set of valid tokens.
         t = self._types.get(v)
         if t is None:
             tv = TOKEN_TYPES[np.array(v, np.int64)]
@@ -313,6 +331,7 @@ class EntityEvaluator(object):
         return t
 
     def evaluate(self, raw, pos, me):
+        # Policy logits and head values for a position (entity branch memoised).
         net = self.net
         pre = self._token_inputs(pos, me) if pos.lists is not None else None
         hit = self._pre.get(pre) if pre is not None else None
@@ -358,6 +377,7 @@ class EntityEvaluator(object):
         return policy, [pw / z, pd / z, pl / z, float(s.dot(self.SB) / add_reduce(s)), float(r.dot(self.RB) / add_reduce(r))]
 
     def _token_inputs(self, pos, me):
+        # Hashable summary of a position used as the entity-branch memo key.
         lists = pos.lists
         cells, pac = lists[0], lists[1]
         tl = pos.timeleft
@@ -374,6 +394,7 @@ class EntityEvaluator(object):
         return (me, lists, pos.food.tobytes(), pos.capsule.tobytes(), tuple(margins))
 
     def _entity_branch(self, fa, cells, v, counts):
+        # Compute the entity-branch contribution for a token set.
         net = self.net
         d, H, dh = net.d, net.heads, net.dh
         n = len(v)
@@ -471,12 +492,14 @@ class EntityEvaluator(object):
 
 
 def softmax(z, axis=0):
+    # Numerically stable softmax.
     z = z - np.max(z, axis=axis, keepdims=True)
     e = np.exp(z)
     return e / np.sum(e, axis=axis, keepdims=True)
 
 
 def head_values(out):
+    # Win/draw/loss probabilities and expected score and return from the heads.
     wdl = softmax(out["wdl"], axis=0)
     score = softmax(out["score"], axis=0)
     ret = softmax(out["aux_ret"], axis=0)

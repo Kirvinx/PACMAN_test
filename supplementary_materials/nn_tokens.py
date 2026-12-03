@@ -15,6 +15,7 @@ _MEMO_LIMIT = 200000
 
 
 def _delta(d1, d0):
+    # Clipped change in distance, scaled to [-1, 1].
     if d1 < 0 or d0 < 0:
         return 0.0
     d = d1 - d0
@@ -25,6 +26,7 @@ class _FoodEntry(object):
     __slots__ = ("cells", "nearest", "near", "order")
 
     def __init__(self, ctx, cells):
+        # Food cells for one side and nearest-food lookups.
         self.cells = cells
         self.order = {}
         if len(cells) == 0:
@@ -41,6 +43,7 @@ class _FoodEntry(object):
 class TokenContext(object):
 
     def __init__(self, enc):
+        # Per-map tables for building entity tokens.
         self.W, self.H, self.n = enc.W, enc.H, enc.n
         if len(enc.capsule_cells) > N_CAPSULE:
             raise ValueError("more than %d capsules in the layout" % N_CAPSULE)
@@ -104,6 +107,7 @@ class TokenContext(object):
         self._dtok = {}
 
     def food_entry(self, food, red):
+        # Cached food entry for a food mask and side.
         key = (food.tobytes(), red)
         e = self._food.get(key)
         if e is None:
@@ -114,6 +118,7 @@ class TokenContext(object):
         return e
 
     def targets(self, entry, mc):
+        # Food targets nearest to a cell (cached).
         t = entry.order.get(mc)
         if t is None:
             cells = entry.cells
@@ -128,6 +133,7 @@ class TokenContext(object):
         return t
 
     def dtok(self, tcell):
+        # Distance matrix between token cells (cached).
         v = self._dtok.get(tcell)
         if v is None:
             if len(self._dtok) >= _MEMO_LIMIT:
@@ -143,6 +149,7 @@ class TokenContext(object):
         return v
 
     def build_valid(self, pos, me):
+        # Feature rows and cells of the valid tokens (agents, moves, food, capsules).
         lists = pos.lists
         if lists is not None:
             cells, pac, scared, carry, ret = lists
@@ -169,6 +176,7 @@ class TokenContext(object):
         left = 0 if left < 0 else 1200 if left > 1200 else left
 
         def row(c, specific):
+            # Append the shared features for one token cell.
             h = head[c]
             t = tail[c]
             out.extend((h[0], h[1], DN[dm[c]], DN[de1[c]], DN[dmt[c]], DN[de3[c]],
@@ -239,6 +247,7 @@ class TokenContext(object):
         return out, tcell, tuple(slots_valid), (4, nm, nc, nf, n - 4 - nm - nc - nf)
 
     def tokens(self, pos, me):
+        # Full token feature matrix, mask and distances for the network.
         rows, cells, valid, _counts = self.build_valid(pos, me)
         feats = np.zeros((N_TOKENS, N_FEATURES), np.float32)
         feats[list(valid)] = np.array(rows, np.float32).reshape(len(valid), N_FEATURES)

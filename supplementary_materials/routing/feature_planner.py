@@ -19,6 +19,7 @@ class PreparedFeatures:
 
 
 def _bounded_routes(maze, p, balanced, max_checks, max_waypoints):
+    # Greedy food routes under a work budget, for large problems.
     routes, endpoints = [[], []], list(p.positions)
     lengths, remaining, checks, added = [0, 0], set(p.food), 0, 0
     while remaining and added < max_waypoints:
@@ -53,6 +54,7 @@ def _bounded_routes(maze, p, balanced, max_checks, max_waypoints):
 def prepare_features(geometry, root, initial_food_count, *,
                      full_food_limit=FULL_FOOD_LIMIT, full_cell_limit=FULL_CELL_LIMIT,
                      max_checks=MAX_CANDIDATE_CHECKS, max_waypoints=MAX_WAYPOINTS):
+    # Plan routes (full or bounded) and build the route-feature context.
     maze = geometry.maze
     validate(maze, root)
     if min(full_food_limit, full_cell_limit, max_checks, max_waypoints) < 0:

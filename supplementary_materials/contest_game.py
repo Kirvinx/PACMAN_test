@@ -13,6 +13,7 @@ NAME_TO_ACTION = dict((n, i) for i, n in enumerate(ACTION_NAMES))
 
 
 def determinize(state, assumed):
+    # Copy the state and place unseen agents at the given assumed cells.
     s = state.deep_copy()
     for i, pos in assumed.items():
         st = s.data.agent_states[i]
@@ -26,6 +27,7 @@ def determinize(state, assumed):
 class ContestGame(GS.Game):
     def __init__(self, ctx, net, red_team, evaluator_cache=None, lambda_score=0.2,
                  mu_ret=0.52, ret_carry=0.0, shared=None):
+        # Wrap the contest engine as a search game backed by the network.
         self.ctx = ctx
         self.net = net
         self.red = list(red_team)
@@ -54,15 +56,18 @@ class ContestGame(GS.Game):
         self.tokens = self.entity.tokens if self.entity is not None else None
 
     def begin_search(self, state, agent):
+        # Reset per-search memos and plan the food routes from the root.
         self.route_died = 0
         self._food_memo = {}
         if self.routes is not None:
             self.routes.prepare(self.position_from(state, self._assumed), agent)
 
     def select_route_branch(self, deaths):
+        # Record which agents have died so route inputs know the plan broke.
         self.route_died = deaths
 
     def route_deaths(self, before, after, mover, action):
+        # Bitmask of agents that died (were sent home) on this step.
         if self.routes is None:
             return 0
         deaths = 0
@@ -97,6 +102,7 @@ class ContestGame(GS.Game):
         return deaths
 
     def legal_actions(self, state, agent):
+        # Legal action indices for an agent, memoised by position and direction.
         conf = state.data.agent_states[agent].configuration
         if conf is None:
             return sorted(NAME_TO_ACTION[a] for a in state.get_legal_actions(agent))
@@ -107,28 +113,35 @@ class ContestGame(GS.Game):
         return legal
 
     def step(self, state, agent, action):
+        # Apply one action and return the successor state.
         return state.generate_successor(agent, ACTION_NAMES[action])
 
     def is_terminal(self, state):
+        # True when the game is over or out of time.
         return state.is_over() or state.data.timeleft <= 0
 
     def terminal_utility(self, state, agent, lambda_score):
+        # Final value for an agent: win/draw/loss sign plus a small score term.
         z = state.get_score() if self.red[agent] else -state.get_score()
         sign = 1.0 if z > 0 else (-1.0 if z < 0 else 0.0)
         return sign + lambda_score * max(-40, min(40, z)) / 40.0
 
     def is_red(self, agent):
+        # True if the agent is on the red team.
         return self.red[agent]
 
     def agent_cell(self, state, agent):
+        # Agent position as integers, or (-1, -1) if unknown.
         p = state.get_agent_position(agent)
         return (int(p[0]), int(p[1])) if p is not None else (-1, -1)
 
     def _state_key(self, state):
+        # Hashable key that identifies a game state.
         return (tuple(self._read_agents(state)), self._food_entry(state)[1], tuple(state.data.capsules),
                 state.data.score, state.data.timeleft)
 
     def _read_agents(self, state):
+        # Per-agent tuple: cell index, pacman flag, scared timer, carrying, returned.
         idx = self.ctx_index
         out = []
         for i, st in enumerate(state.data.agent_states):
@@ -142,6 +155,7 @@ class ContestGame(GS.Game):
         return out
 
     def _capsule_mask(self, capsules):
+        # Boolean cell mask of the remaining capsules (memoised).
         key = tuple(capsules)
         cap = self._cap_memo.get(key)
         if cap is None:
@@ -156,6 +170,7 @@ class ContestGame(GS.Game):
         return cap
 
     def _position(self, state, agents):
+        # Build the encoder's Position object from a state.
         grid = self.ctx.grid
         entry = self._food_entry(state)
         food = entry[2]
@@ -173,14 +188,17 @@ class ContestGame(GS.Game):
         return pos
 
     def position_from(self, state, assumed):
+        # Position for a state, using the given cells for unseen agents.
         self._assumed = assumed
         return self._position(state, self._read_agents(state))
 
     @staticmethod
     def _food_fingerprint(state):
+        # Hashable copy of the food grid.
         return tuple(map(tuple, state.data.food.data))
 
     def _food_entry(self, state):
+        # Memoised food id and mask for the state's food grid.
         data = state.data.food.data
         entry = self._food_memo.get(id(data))
         if entry is None or entry[0] is not data:
@@ -194,6 +212,7 @@ class ContestGame(GS.Game):
         return entry
 
     def evaluate(self, state, agent, prev):
+        # Network evaluation (policy logits, value, head values), with caching.
         key = None
         agents = self._read_agents(state)
         if self.cache is not None:
@@ -223,6 +242,7 @@ class ContestGame(GS.Game):
         return res
 
     def _phi(self, state, terminal):
+        # Shaping potential: food carried by red minus food carried by blue.
         if terminal or self.ret_carry == 0.0:
             return 0.0
         p = 0
@@ -233,6 +253,7 @@ class ContestGame(GS.Game):
         return self.ret_carry * p
 
     def edge_reward(self, before, after, agent):
+        # Reward on one step: score change plus the carried-food shaping term.
         r = float(after.data.score - before.data.score)
         if self.ret_carry == 0.0:
             return r

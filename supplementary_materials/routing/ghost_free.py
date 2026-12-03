@@ -8,12 +8,14 @@ INF = 10 ** 9
 
 class Maze:
     def __init__(self, rows, red=True, topology=None, distances=None, distance_cells=None, distancer=None):
+        # Maze graph with distances, paths home and corridor cells for one team.
         self.rows = tuple(rows)
         self.height, self.width = len(rows), len(rows[0])
         if any(len(r) != self.width for r in rows):
             raise ValueError('maze rows must have equal widths')
         self.red = red
         def key(p):
+            # Map a cell into the team's own orientation.
             return p if red else (self.width-1-p[0], self.height-1-p[1])
         self.cells = tuple(sorted(((x, self.height-1-y) for y, row in enumerate(rows)
                                    for x, ch in enumerate(row) if ch != '%'), key=key))
@@ -91,12 +93,14 @@ class Maze:
 
     @classmethod
     def from_distancer(cls, walls, distancer, red=True, topology=None):
+        # Build a maze from the contest wall grid.
         rows = [''.join('%' if walls[x][y] else ' ' for x in range(walls.width))
                 for y in range(walls.height-1,-1,-1)]
         return cls(rows, red=red, topology=topology, distancer=distancer)
 
     @classmethod
     def from_context(cls, ctx, red=True, topology=None):
+        # Build a maze from the encoder's cell list.
         rows = [['%'] * int(ctx.W) for _ in range(int(ctx.H))]
         for x,y in ctx.xy:
             rows[int(ctx.H)-1-int(y)][int(x)] = ' '
@@ -104,6 +108,7 @@ class Maze:
                    distances=ctx.D, distance_cells=ctx.xy)
 
     def path(self, a, b):
+        # Shortest path between two cells (memoised).
         key = (a, b)
         if key not in self._paths:
             if self.dist[a][b] == INF:
@@ -139,6 +144,7 @@ class Plan:
 
     @property
     def objective(self):
+        # Sort key for plans: finish early first, else bank and carry the most.
         length = sum(map(len, self.paths))
         if self.finish_ply is not None:
             return (0, self.finish_ply, length)
@@ -146,6 +152,7 @@ class Plan:
 
 
 def validate(maze, p):
+    # Check that a routing problem is well formed.
     if len(p.positions) != 2 or len(p.carrying) != 2:
         raise ValueError('exactly two teammates required')
     if sorted(p.credit_order) != [0, 1]:
@@ -167,6 +174,7 @@ def validate(maze, p):
 
 
 def trace(maze, p, paths, routes=((), ())):
+    # Simulate both teammates following their paths and record events.
     pos, carry, food = list(p.positions), list(p.carrying), set(p.food)
     banked, events = 0, []
     finish = 0 if p.needed == 0 else None
@@ -193,6 +201,7 @@ def trace(maze, p, paths, routes=((), ())):
 
 
 def route_paths(maze, p, routes):
+    # Turn food orders into cell-by-cell paths.
     paths = []
     for a, route in enumerate(routes):
         c, path = p.positions[a], []
@@ -205,16 +214,19 @@ def route_paths(maze, p, routes):
 
 
 def evaluate(maze, p, routes):
+    # Trace a pair of routes and return the resulting plan.
     return trace(maze, p, route_paths(maze, p, routes), routes)
 
 
 class _PlanEvaluator:
     def __init__(self, maze, problem):
+        # Plan evaluator with cached tours and segments.
         self.maze, self.problem = maze, problem
         self.tours = [{}, {}]
         self.segments = {}
 
     def _segment(self, maze, u, v):
+        # Cached path segment between two route points.
         seg = maze.path(u, v)
         food_set, home = self.problem.food, maze.home
         inner = []
@@ -232,6 +244,7 @@ class _PlanEvaluator:
         return out
 
     def _tour(self, maze, p, a, route):
+        # Cached full tour for one teammate's route.
         segments = self.segments
         current, parts = p.positions[a], []
         for target in route:
@@ -257,6 +270,7 @@ class _PlanEvaluator:
         return cached
 
     def trial(self, maze, p, routes, bound=None):
+        # Cheaply score a candidate and only build the plan if it can win.
         tours = self.tours
         r0, r1 = routes
         t0 = tours[0].get(r0)
@@ -300,6 +314,7 @@ class _PlanEvaluator:
         return _Trial(routes, (1, -banked, -(carry[0]+carry[1]), length), None, self, maze, p)
 
     def __call__(self, maze, p, routes, bound=None):
+        # Evaluate a pair of routes into a full plan.
         paths, schedules = [], []
         for a, route in enumerate(routes):
             cached = self.tours[a].get(route)
@@ -345,10 +360,12 @@ class _Trial(object):
     __slots__ = ("routes", "objective", "finish_ply", "_src")
 
     def __init__(self, routes, objective, finish_ply, evaluator, maze, p):
+        # Lazy plan: holds the score now, builds the full plan on demand.
         self.routes, self.objective, self.finish_ply = routes, objective, finish_ply
         self._src = (evaluator, maze, p)
 
     def __getattr__(self, name):
+        # Build the full plan the first time another field is read.
         if name.startswith('_'):
             raise AttributeError(name)
         evaluator, maze, p = self._src
@@ -356,6 +373,7 @@ class _Trial(object):
 
 
 def route_length(maze, start, route, carry=0):
+    # Length of a route including the walk home.
     c, length = start, 0
     for f in route:
         length += maze.dist[c][f]; c = f
@@ -363,6 +381,7 @@ def route_length(maze, start, route, carry=0):
 
 
 def greedy_routes(maze, p, insertion=False):
+    # Initial routes built greedily from food distances.
     routes = [[], []]
     remaining = set(p.food)
     dist, home_dist = maze.dist, maze.home_dist
@@ -412,6 +431,7 @@ def greedy_routes(maze, p, insertion=False):
 
 
 def neighbors(routes):
+    # Local-search moves: drop, move or reverse food in the routes.
     for a in range(2):
         r = routes[a]
         for i, food in enumerate(r):
@@ -432,6 +452,7 @@ def neighbors(routes):
 
 
 def neighbor_set(routes):
+    # Same moves as neighbors(), collected into a set.
     out = set()
     add = out.add
     for a in range(2):
@@ -457,6 +478,7 @@ def neighbor_set(routes):
 
 
 def compact_routes(maze, p, routes):
+    # Drop waypoints that lie on the way between their neighbours.
     out = []
     for a, original in enumerate(routes):
         route = list(original)
@@ -474,6 +496,7 @@ def compact_routes(maze, p, routes):
 
 
 def nearest_routes(maze, p):
+    # Initial routes that always take the nearest food.
     routes, remaining = [[], []], set(p.food)
     while remaining:
         _, a, f = min((maze.dist[routes[a][-1] if routes[a] else p.positions[a]][f], a, f)
@@ -486,6 +509,7 @@ def nearest_routes(maze, p):
 
 
 def return_options(maze, p, routes):
+    # For each teammate, the ways to stop early and go home.
     bits = {f: 1 << j for j, f in enumerate(sorted(p.food))}
     options = []
     for a, route in enumerate(routes):
@@ -517,6 +541,7 @@ def return_options(maze, p, routes):
 
 
 def early_returns(maze, p, incumbent, limit=12, evaluator=evaluate):
+    # Try plans where teammates return home early.
     options = return_options(maze, p, incumbent.routes)
     pool = []
     for r0, l0, m0 in options[0]:
@@ -536,6 +561,7 @@ def early_returns(maze, p, incumbent, limit=12, evaluator=evaluate):
 
 
 def omission_neighbors(maze, p, routes, segments=False, dead_ends=False):
+    # Candidates that skip part of a route.
     if segments:
         for a, route in enumerate(routes):
             for i in range(len(route)):
@@ -564,11 +590,13 @@ def omission_neighbors(maze, p, routes, segments=False, dead_ends=False):
 def plan(maze, p, improve=True, rounds=6, candidates=96, compact=True,
          quota=True, segments=False, dead_ends=True, quota_rank=False,
          quota_before=False):
+    # Find good food routes for two teammates by local search.
     validate(maze, p)
     evaluate = _PlanEvaluator(maze, p)
     if p.needed == 0:
         return evaluate(maze, p, ((), ()))
     def prepare(routes):
+        # Optionally compact routes before evaluating them.
         return compact_routes(maze, p, routes) if compact else routes
     best = evaluate(maze, p, prepare(greedy_routes(maze, p)))
     evaluations = 1
@@ -655,6 +683,7 @@ def plan(maze, p, improve=True, rounds=6, candidates=96, compact=True,
 
 
 def exact(maze, p, max_states=250000):
+    # Exact breadth-first solver for small problems.
     validate(maze, p)
     food = tuple(sorted(p.food)); bits = {f: 1 << i for i, f in enumerate(food)}
     initial_total = len(food)+sum(p.carrying)

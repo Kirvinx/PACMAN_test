@@ -7,6 +7,7 @@ from supplementary_materials.routing.feature_planner import prepare_features
 
 class RouteInputs:
     def __init__(self, encoder):
+        # Set up the route planner geometry for both teams.
         self.encoder = encoder
         self.geometry = {}
         self.mapping = {}
@@ -23,6 +24,7 @@ class RouteInputs:
         self._enemy_half = {red: encoder.red_half != red for red in (True, False)}
 
     def problem(self, pos, red, agents, offset=0):
+        # Build the food-collection routing problem for a team.
         mapping = self.mapping[red]
         mask = pos.food & self._enemy_half[red]
         key = mask.tobytes()
@@ -40,6 +42,7 @@ class RouteInputs:
                        max(0, pos.timeleft-offset), (0, 1) if agents[0]<agents[1] else (1, 0))
 
     def prepare(self, root, first):
+        # Plan food routes for both teams at the search root.
         for offset in (0, 1):
             a = (first+offset)%4
             red = bool(self.encoder.agent_is_red[a])
@@ -54,6 +57,7 @@ class RouteInputs:
             self.sem[red] = self._sem_ids.setdefault(sem, sem)
 
     def _food(self, pos, red):
+        # Enemy-side food cells in planner indices (memoised).
         cache = self._leaf_food[red]
         key = pos.food.tobytes()
         food = cache.get(key)
@@ -66,6 +70,7 @@ class RouteInputs:
         return food
 
     def encode(self, pos, me, deaths=0):
+        # Route features for an agent at a search position.
         red = bool(self.encoder.agent_is_red[me])
         agents = self.agents[red]
         lists = pos.lists
@@ -81,6 +86,7 @@ class RouteInputs:
         return self.contexts[red].encode(leaf, 0 if me == a0 else 1, bool(deaths & ((1 << a0) | (1 << a1))))
 
     def key(self, me, deaths=0):
+        # Cache key for the route features of an agent.
         red = bool(self.encoder.agent_is_red[me])
         agents = self.agents[red]
         return (self.sem[red], bool(deaths & sum(1<<a for a in agents)))

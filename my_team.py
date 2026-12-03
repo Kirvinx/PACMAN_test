@@ -38,6 +38,7 @@ if HISTORY not in HISTORY_MODES:
 
 def create_team(first_index, second_index, is_red, first="NNAgent", second="NNAgent",
                 num_training=0, params=None):
+    # Build the two agents and give them one shared team context.
     agents = [NNAgent(first_index), NNAgent(second_index)]
     shared = {}
     for agent in agents:
@@ -48,6 +49,7 @@ def create_team(first_index, second_index, is_red, first="NNAgent", second="NNAg
 class _TeamCtx(object):
 
     def __init__(self, agent, game_state):
+        # Per-team state: map encoder, network, evaluation cache and move history.
         self.encoder = _build_encoder(game_state, agent)
         self.net = _load_net()
         self.cache = EvalCache(capacity=120000)
@@ -62,6 +64,7 @@ class _TeamCtx(object):
 
 
 def _load_net():
+    # Load the embedded network weights and check they match this encoder.
     import importlib
     module = WEIGHTS_MODULE or "supplementary_materials.nn_weights"
     net = nn_infer.net_from_module(importlib.import_module(module))
@@ -72,6 +75,7 @@ def _load_net():
 
 
 def _build_encoder(game_state, agent):
+    # Precompute maze distances and map topology used by the encoder.
     walls = game_state.get_walls()
     W, H = walls.width, walls.height
     cells = [(x, y) for x in range(W) for y in range(H) if not walls[x][y]]
@@ -106,9 +110,11 @@ def _build_encoder(game_state, agent):
 class NNAgent(CaptureAgent):
 
     def observation_function(self, game_state):
+        # Return the observation unchanged.
         return game_state
 
     def register_initial_state(self, game_state):
+        # Set up the shared context and search game, and warm up the network.
         CaptureAgent.register_initial_state(self, game_state)
         shared = getattr(self, "_team_context", None)
         if shared is None:
@@ -136,6 +142,7 @@ class NNAgent(CaptureAgent):
             pass
 
     def choose_action(self, game_state):
+        # Pick a move by search; fall back to a safe legal move on error.
         t0 = time.perf_counter()
         legal = game_state.get_legal_actions(self.index)
         self.ctx.history.before_search(self.index, game_state.data.timeleft)
@@ -154,6 +161,7 @@ class NNAgent(CaptureAgent):
         return name
 
     def _record_move(self, game_state, action):
+        # Update the move history after choosing an action.
         p = game_state.get_agent_position(self.index)
         if p is None:
             return
@@ -161,6 +169,7 @@ class NNAgent(CaptureAgent):
         self.ctx.history.after_move(self.index, p, next_cell, game_state.data.timeleft)
 
     def _next_enemy_cell(self, game_state, action):
+        # Where the next enemy would stand after our move (for the history).
         try:
             return game_state.generate_successor(self.index, action).get_agent_position((self.index + 1) % 4)
         except Exception:
@@ -169,6 +178,7 @@ class NNAgent(CaptureAgent):
             return None
 
     def _world(self, game_state):
+        # Return the state to search on; unseen enemies go to their last-seen cells.
         ctx = self.ctx
         hidden = {}
         for i in range(4):
@@ -186,6 +196,7 @@ class NNAgent(CaptureAgent):
         return determinize(game_state, hidden)
 
     def _choose(self, game_state, t0, legal):
+        # Run the Gumbel search and return the chosen legal action name.
         ctx = self.ctx
         world = self._world(game_state)
         cfg = GS.SearchConfig(n_sims=N_SIMS, gumbel_noise=False, q_range_floor=Q_FLOOR,
@@ -206,6 +217,7 @@ class NNAgent(CaptureAgent):
         return name
 
     def _route_tiebreak(self, game_state, world, stats, action):
+        # Among near-equal moves, prefer the one that best follows the food route.
         if TIEBREAK_PACONLY and not game_state.get_agent_state(self.index).is_pacman:
             return action
         if not stats.get("Q") or self._game.routes is None:
@@ -227,10 +239,12 @@ class NNAgent(CaptureAgent):
         return max((a for a in near if prog[a] == top), key=lambda a: util[a])
 
     def final(self, game_state):
+        # End-of-game cleanup of the shared team context.
         CaptureAgent.final(self, game_state)
         self._team_context.clear()
 
 
 def _is_timeout(agent):
+    # True if the exception being handled is the engine's timeout.
     t = sys.exc_info()[0]
     return t is not None and "Timeout" in getattr(t, "__name__", "")

@@ -9,12 +9,14 @@ RET_GAMMA = 0.997
 
 
 def view_action(a, red):
+    # Mirror an action into the red team's point of view.
     if red:
         return a
     return {NORTH: SOUTH, SOUTH: NORTH, EAST: WEST, WEST: EAST}.get(a, a)
 
 
 def view_order(red):
+    # Action order as seen from the agent's side of the board.
     return [0, 1, 2, 3, 4] if red else [1, 0, 3, 2, 4]
 
 
@@ -22,6 +24,7 @@ _VIEW = {True: (0, 1, 2, 3, 4), False: (1, 0, 3, 2, 4)}
 
 
 def considered_visits_sequence(max_considered, n_sims):
+    # Visit schedule for sequential halving over the considered actions.
     if max_considered <= 1:
         return [0] * n_sims
     halving_steps = int(math.ceil(math.log2(float(max_considered))))
@@ -46,6 +49,7 @@ class SearchConfig(object):
     def __init__(self, n_sims=128, max_considered=16, c_visit=50.0, c_scale=0.2,
                  lambda_score=0.2, q_range_floor=0.1, gumbel_noise=False, mu_ret=0.0,
                  deadline=None, draw_weight=0.0):
+        # Search settings: simulations, scaling constants, deadline, draw weight.
         self.n_sims = n_sims
         self.max_considered = max_considered
         self.c_visit = c_visit
@@ -61,36 +65,47 @@ class SearchConfig(object):
 class Game(object):
 
     def begin_search(self, state, agent):
+        # Hook called once at the start of each search.
         pass
 
     def select_route_branch(self, deaths):
+        # Hook: tell the game which agents died on the current path.
         pass
 
     def route_deaths(self, before, after, mover, action):
+        # Hook: which agents died on a step (bitmask).
         return 0
 
     def legal_actions(self, state, agent):
+        # Legal actions for an agent.
         raise NotImplementedError
 
     def step(self, state, agent, action):
+        # Successor state after an action.
         raise NotImplementedError
 
     def is_terminal(self, state):
+        # True if the state ends the game.
         raise NotImplementedError
 
     def terminal_utility(self, state, agent, lambda_score):
+        # Value of a finished game for an agent.
         raise NotImplementedError
 
     def is_red(self, agent):
+        # True if the agent is on the red team.
         raise NotImplementedError
 
     def agent_cell(self, state, agent):
+        # Position of an agent.
         raise NotImplementedError
 
     def evaluate(self, state, agent, prev):
+        # Network policy and value for a state.
         raise NotImplementedError
 
     def edge_reward(self, before, after, agent):
+        # Reward collected on one step.
         return 0.0
 
 
@@ -99,6 +114,7 @@ class Node(object):
                  "N", "W", "total_N", "child", "prev", "edge_r", "edge_disc", "route_died", "vorder", "u")
 
     def __init__(self, state, agent, legal, logit, prior, value, hv, terminal, prev):
+        # Search tree node: state, priors, value and per-action visit statistics.
         self.state = state
         self.agent = agent
         self.legal = legal
@@ -121,6 +137,7 @@ class Node(object):
 
 class Search(object):
     def __init__(self, game, cfg, rng):
+        # Hold the game, settings and random generator for one search.
         self.g = game
         self.cfg = cfg
         self.rng = rng
@@ -128,6 +145,7 @@ class Search(object):
         self._red = [bool(game.is_red(i)) for i in range(4)]
 
     def make_node(self, state, agent, prev, deaths=0):
+        # Create a tree node, evaluating it with the network unless terminal.
         self.nodes_made += 1
         dw = self.cfg.draw_weight
         if self.g.is_terminal(state):
@@ -150,6 +168,7 @@ class Search(object):
 
     @staticmethod
     def _softmax_legal(logit, legal):
+        # Softmax of the logits over legal actions only.
         p = [0.0] * NUM_ACTIONS
         if not legal:
             return p
@@ -164,6 +183,7 @@ class Search(object):
         return p
 
     def completed_q_transformed(self, n):
+        # Completed Q-values (unvisited use the mixed value), rescaled for Gumbel.
         sum_prior_visited = 0.0
         sum_pq = 0.0
         for a in range(NUM_ACTIONS):
@@ -189,6 +209,7 @@ class Search(object):
         return out, mix
 
     def select_interior(self, n):
+        # Choose the action at an inner node (Gumbel MuZero deterministic selection).
         N, W, prior, legal, logit = n.N, n.W, n.prior, n.legal, n.logit
         if not legal:
             return None
@@ -249,6 +270,7 @@ class Search(object):
         return best
 
     def simulate(self, root, a0):
+        # Run one simulation from the root action down to a new leaf and back up.
         path = []
         cur, a = root, a0
         dl = self.cfg.deadline
@@ -280,9 +302,11 @@ class Search(object):
         self._backup(path)
 
     def _backup_partial(self, path):
+        # Back up a simulation cut short by the deadline.
         self._backup(path)
 
     def _backup(self, path):
+        # Propagate the leaf value and step rewards up the visited path.
         last_n, last_a = path[-1]
         leaf = last_n.child[last_a]
         mu = self.cfg.mu_ret
@@ -311,6 +335,7 @@ class Search(object):
 
 
 def gumbel_search(game, state, agent, prev, cfg, rng, stats=None):
+    # Gumbel MuZero search from a state; returns action, policy, value, node count.
     game.begin_search(state, agent)
     s = Search(game, cfg, rng)
     root = s.make_node(state, agent, prev)

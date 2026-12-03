@@ -13,14 +13,17 @@ _MEMO_LIMIT = 60000
 
 
 def _plane(k, p):
+    # Input offset of a window plane.
     return (k * NE.WIN_PLANES + p) * WIN_AREA
 
 
 def _win_cols(k, planes):
+    # Input columns of the given window planes.
     return np.concatenate([np.arange(_plane(k, p), _plane(k, p) + WIN_AREA) for p in planes])
 
 
 def _coarse_cols(planes):
+    # Input columns of the given coarse-grid planes.
     return np.concatenate([np.arange(NE.WINDOWS_SIZE + p * NBINS, NE.WINDOWS_SIZE + (p + 1) * NBINS) for p in planes])
 
 
@@ -28,6 +31,7 @@ class _FoodInfo(object):
     __slots__ = ("on", "near", "near_list", "count")
 
     def __init__(self, ctx, mask, kind):
+        # Per-half food masks, nearest-food fields and counts.
         self.on = {True: mask & ctx.red_half, False: mask & ~ctx.red_half}
         self.near = {h: ctx._mask_field(self.on[h], kind) for h in (True, False)}
         self.near_list = {h: self.near[h].tolist() for h in (True, False)}
@@ -36,6 +40,7 @@ class _FoodInfo(object):
 
 class FirstLayer(object):
     def __init__(self, ctx, W1, b1):
+        # Precompute first-layer weight slices for incremental evaluation.
         self.ctx = ctx
         self.b1 = b1
         self.W1 = W1
@@ -85,6 +90,7 @@ class FirstLayer(object):
         self._ones = np.ones(WIN_AREA, np.float32)
 
     def clear_layout_memos(self):
+        # Drop memoised partial sums when they grow too large.
         self._slow[0].clear()
         self._slow[1].clear()
         self._cslow.clear()
@@ -93,6 +99,7 @@ class FirstLayer(object):
         self.ctx.reset_cache()
 
     def _layout_id(self, mask):
+        # Small id for a food or capsule layout.
         b = mask.tobytes()
         i = self._ids.get(b)
         if i is None:
@@ -100,12 +107,14 @@ class FirstLayer(object):
         return i
 
     def _layout(self, kind, mask, i):
+        # Cached food info for a layout id.
         info = self._info.get((kind, i))
         if info is None:
             info = self._info[(kind, i)] = _FoodInfo(self.ctx, mask, kind)
         return info
 
     def _window_slow(self, k, red, cc, food, cap):
+        # First-layer contribution of the slowly changing window planes.
         ctx = self.ctx
         win, valid, wi, walls, centre_dist, depth, home, half_dist = ctx._windows[red][cc]
         x = np.empty((len(WIN_SLOW), NE.WIN, NE.WIN), np.float32)
@@ -123,6 +132,7 @@ class FirstLayer(object):
         return self.W_slow[k] @ x.ravel()
 
     def _coarse_slow(self, red, food, cap):
+        # First-layer contribution of the slowly changing coarse planes.
         ctx = self.ctx
         bins, cids, _tot = ctx._members[red]
         has_tot, _has_free, safe_tot, _safe_free, walls, depth = ctx._coarse_static[red]
@@ -134,6 +144,7 @@ class FirstLayer(object):
         return self.W_coarse_slow @ x.ravel()
 
     def _coarse_me(self, red, mc):
+        # Coarse-grid contribution that depends on the agent's own cell.
         ctx = self.ctx
         bins, cids, _tot = ctx._members[red]
         _t, has_free, _st, safe_free, _w, _d = ctx._coarse_static[red]
@@ -141,6 +152,7 @@ class FirstLayer(object):
         return self.W_coarse6 @ np.where(has_free, sums / safe_free, 1.0).astype(np.float32)
 
     def _coarse_cell(self, plane, red, cell):
+        # Coarse-grid contribution of a single cell (cached).
         key = (plane, red, cell)
         v = self._cell.get(key)
         if v is None:
@@ -153,6 +165,7 @@ class FirstLayer(object):
         return v
 
     def _flat_cells(self, red, cc):
+        # Window cell indices around an agent (cached).
         key = (red, cc)
         v = self._flat.get(key)
         if v is None:
@@ -162,6 +175,7 @@ class FirstLayer(object):
         return v
 
     def _field(self, targets, flat):
+        # Distance field to one or two target cells.
         if not targets:
             return self._ones
         row = self.dn_ext[targets[0]][flat]
@@ -170,6 +184,7 @@ class FirstLayer(object):
         return row
 
     def compute(self, pos, me, prev, route=None):
+        # First-layer output for a position, without building the full input.
         if len(self._slow[0]) + len(self._slow[1]) + len(self._cslow) >= _MEMO_LIMIT or len(self._ids) >= _LAYOUT_LIMIT:
             self.clear_layout_memos()
         lists = pos.lists
@@ -289,6 +304,7 @@ class FirstLayer(object):
         return h
 
     def _scalars(self, cells, pac, scared, carry, ret, me, mate, red, food, cap, pos):
+        # Global and per-agent scalar inputs.
         team = self.red_team
         ret_mine = ret_theirs = 0
         mine_scared = theirs_scared = False
@@ -349,6 +365,7 @@ class FirstLayer(object):
         return out
 
     def _trap_margin(self, cells, pac, scared, ared, cell):
+        # How safely an agent can leave its dead-end before an enemy blocks it.
         door = self.exit[cell]
         if door < 0:
             return 1.0
