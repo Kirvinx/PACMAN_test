@@ -1,3 +1,6 @@
+"""Builds the entity tokens (agents, moves, food, capsules) read by the
+network's attention branch."""
+
 import numpy as np
 
 N_AGENT, N_MOVE, N_CAPSULE, N_FOOD, N_HOME = 4, 5, 4, 6, 1

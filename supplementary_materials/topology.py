@@ -1,3 +1,6 @@
+"""Maze analysis: junctions, dead ends, articulation points and trap regions
+(pockets) with their depth."""
+
 from collections import deque
 
 

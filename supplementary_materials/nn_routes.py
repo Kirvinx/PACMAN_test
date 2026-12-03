@@ -1,3 +1,6 @@
+"""Plans food-collection routes at the search root and turns them into route
+features for the network."""
+
 import numpy as np
 from supplementary_materials.routing.features import Leaf
 from supplementary_materials.routing.ghost_free import Maze, Problem

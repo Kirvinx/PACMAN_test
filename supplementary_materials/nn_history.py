@@ -1,3 +1,5 @@
+"""Keeps the recent cells of all four agents, which the network uses as input."""
+
 BLANK = (-1, -1, -1, -1)
 MODES = ("full", "team", "own")
 

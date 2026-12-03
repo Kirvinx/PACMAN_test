@@ -1,3 +1,6 @@
+"""Route features for a position: each teammate's progress along its planned
+food route, distances and food left."""
+
 from dataclasses import dataclass, field
 import hashlib
 

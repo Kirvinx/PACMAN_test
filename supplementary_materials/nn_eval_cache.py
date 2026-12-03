@@ -1,3 +1,6 @@
+"""Cache of network evaluations so positions reached by different move orders
+are only evaluated once."""
+
 class EvalCache(object):
 
     __slots__ = ("_d", "_cap", "hits", "misses", "_order", "food_ids")

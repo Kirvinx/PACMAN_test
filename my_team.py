@@ -1,3 +1,6 @@
+"""2Pac contest agent: each move runs a Gumbel MuZero tree search guided by a
+neural network (policy and value) and plays the best action found."""
+
 import os
 
 for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",

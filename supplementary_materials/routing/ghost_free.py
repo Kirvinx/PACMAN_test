@@ -1,3 +1,6 @@
+"""Two-agent food-collection planner that ignores enemies: finds routes that
+bank the needed food as early as possible."""
+
 from collections import deque
 from dataclasses import dataclass
 from heapq import nsmallest

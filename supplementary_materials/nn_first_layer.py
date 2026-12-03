@@ -1,3 +1,6 @@
+"""Fast computation of the network's first layer, reusing the parts of the input
+that rarely change instead of a full matrix product."""
+
 import numpy as np
 
 from supplementary_materials import nn_encoder as NE

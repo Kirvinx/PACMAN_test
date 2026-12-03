@@ -1,3 +1,6 @@
+"""Chooses between the full route planner and a bounded greedy one depending
+on board size, then builds the route-feature context."""
+
 from dataclasses import dataclass
 
 from .features import RouteContext

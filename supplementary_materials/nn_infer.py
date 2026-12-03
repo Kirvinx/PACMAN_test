@@ -1,3 +1,6 @@
+"""NumPy forward pass of the network (MLP trunk plus an attention branch over
+entity tokens) and loading of its weights."""
+
 import array
 import base64
 import zlib

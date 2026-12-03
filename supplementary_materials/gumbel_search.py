@@ -1,3 +1,6 @@
+"""Gumbel MuZero tree search over the four-agent turn order, independent of the
+game through a small Game interface."""
+
 import math
 from time import perf_counter as _now
 

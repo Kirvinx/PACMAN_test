@@ -1,3 +1,5 @@
+"""Trained network weights, embedded as compressed data."""
+
 ENCODER_VERSION = 9
 CONFIG_HASH = 2002033812
 INPUT_SIZE = 4556

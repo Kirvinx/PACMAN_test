@@ -1,3 +1,6 @@
+"""Adapter that lets the search run on the contest GameState: legal moves,
+successor states, rewards and cached network evaluation."""
+
 import numpy as np
 
 from contest.game import Configuration, Directions

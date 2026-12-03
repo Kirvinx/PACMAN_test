@@ -1,3 +1,6 @@
+"""Turns a game position into the network's input vector: local windows around
+the agents, a coarse map of the board, scalar features and route features."""
+
 import numpy as np
 
 WIN_R, WIN, WIN_PLANES = 4, 9, 19
